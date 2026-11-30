@@ -102,10 +102,17 @@ export default function TrainingReportPage() {
   const [aiData, setAiData] = useState<AiNarrativeResponse | null>(null);
 
   // ============================================================================
-  // INLINE EDIT MODE & OVERRIDE STATES (TERMASUK 2-WAY SYNC PENERIMA)
+  // INLINE EDIT MODE & OVERRIDE STATES (TERMASUK INFORMASI PELAKSANAAN)
   // ============================================================================
   const [isEditMode, setIsEditMode] = useState(false);
   const [customRecipient, setCustomRecipient] = useState<string | null>(null);
+  const [customSite, setCustomSite] = useState<string | null>(null);
+  const [customJudul, setCustomJudul] = useState<string | null>(null);
+  const [customHariTanggal, setCustomHariTanggal] = useState<string | null>(null);
+  const [customJumlahSesi, setCustomJumlahSesi] = useState<string | null>(null);
+  const [customWaktuSesi, setCustomWaktuSesi] = useState<string | null>(null);
+  const [customEvaluasi, setCustomEvaluasi] = useState<string | null>(null);
+
   const [customSummary, setCustomSummary] = useState<string | null>(null);
   const [customGoals, setCustomGoals] = useState<string[] | null>(null);
   const [customSubmateri, setCustomSubmateri] = useState<EditableSubmateri[] | null>(null);
@@ -116,7 +123,7 @@ export default function TrainingReportPage() {
 
   // Process & Status indicators
   const [status, setStatus] = useState<{ msg: string; type: '' | 'ok' | 'err' }>({
-    msg: 'Siap. Mulai dengan klik "Upload File" untuk menyusun laporan.',
+    msg: 'Siap. Mulai dengan klik "1. Upload File" untuk menyusun laporan.',
     type: '',
   });
   const [isReadingFile, setIsReadingFile] = useState(false);
@@ -129,8 +136,6 @@ export default function TrainingReportPage() {
   const [uploadModalError, setUploadModalError] = useState<string | null>(null);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
-  const [metaModalOpen, setMetaModalOpen] = useState(false);
-  const [draftMeta, setDraftMeta] = useState<ReportMeta>(meta);
 
   // Multi-form penerima email
   const [emailModalOpen, setEmailModalOpen] = useState(false);
@@ -426,7 +431,6 @@ export default function TrainingReportPage() {
 
     const sesiKeys = Object.keys(sesiMap).sort();
     const validDates = sesiKeys.filter((k) => k !== 'Tanpa Tanggal');
-    // Format tanggal ringkas (bulan/tahun sama cukup disebut sekali, atau rentang berurutan)
     const tanggalRingkas = fmtDateListCompact(validDates);
     const hariTanggal = validDates.length ? validDates.map(fmtDateFull).join(' dan ') : '-';
 
@@ -442,16 +446,41 @@ export default function TrainingReportPage() {
   // ============================================================================
   // 2B. NILAI EFEKTIF (AUTO-SYNC DEFAULT VS CUSTOM EDIT USER)
   // ============================================================================
-  const defaultRecipient = computed.site !== '-' ? `Manajemen ${computed.site}` : 'Manajemen';
+  const effectiveSite = customSite !== null ? customSite : computed.site;
+  const effectiveJudul = customJudul !== null ? customJudul : computed.judul;
+  const effectiveHariTanggal = customHariTanggal !== null ? customHariTanggal : computed.hariTanggal;
+
+  const defaultJumlahSesi = computed.sesiKeys.length ? `${computed.sesiKeys.length} sesi` : '-';
+  const effectiveJumlahSesi = customJumlahSesi !== null ? customJumlahSesi : defaultJumlahSesi;
+
+  const defaultWaktuSesi = meta.waktuSesi || computed.tanggalRingkas;
+  const effectiveWaktuSesi = customWaktuSesi !== null ? customWaktuSesi : defaultWaktuSesi;
+
+  const defaultEvaluasi = testRows.length
+    ? `Pre-test dan post-test, masing-masing ${computed.jumlahSoal} soal`
+    : computed.postScores.length
+    ? 'Post-test'
+    : '-';
+  const effectiveEvaluasi = customEvaluasi !== null ? customEvaluasi : defaultEvaluasi;
+
+  const hasInfoOverrides =
+    customSite !== null ||
+    customJudul !== null ||
+    customHariTanggal !== null ||
+    customJumlahSesi !== null ||
+    customWaktuSesi !== null ||
+    customEvaluasi !== null;
+
+  const defaultRecipient = effectiveSite && effectiveSite !== '-' ? `Manajemen ${effectiveSite}` : 'Manajemen';
   const effectiveRecipient = customRecipient !== null ? customRecipient : defaultRecipient;
 
   const defaultSummary = aiData?.ringkasanFokus
     ? stripEmoji(aiData.ringkasanFokus)
     : meta.tujuan
     ? stripEmoji(meta.tujuan)
-    : computed.judul !== '-'
-    ? `Program berfokus pada materi ${computed.judul} dalam pekerjaan operasional beserta penguatan standar kerja personel.`
-    : 'Belum ada ringkasan materi. Unggah file PPT materi melalui tombol Upload File atau isi melalui Edit Informasi.';
+    : effectiveJudul && effectiveJudul !== '-'
+    ? `Program berfokus pada materi ${effectiveJudul} dalam pekerjaan operasional beserta penguatan standar kerja personel.`
+    : 'Belum ada ringkasan materi. Unggah file PPT materi melalui tombol 1. Upload File atau ubah langsung lewat 2. Mode Edit.';
   const effectiveSummary = customSummary !== null ? customSummary : defaultSummary;
 
   const defaultGoals: string[] = useMemo(() => {
@@ -516,7 +545,7 @@ export default function TrainingReportPage() {
 
   const defaultKesimpulan = aiData?.kesimpulan
     ? stripEmoji(aiData.kesimpulan)
-    : `Training ${computed.judul} telah terdokumentasi dalam ${computed.sesiKeys.length || 1} sesi pada ${computed.tanggalRingkas}.${
+    : `Training ${effectiveJudul || '-'} telah terdokumentasi dalam ${computed.sesiKeys.length || 1} sesi pada ${computed.tanggalRingkas}.${
         computed.totalEval
           ? ` Hasil evaluasi menunjukkan ${computed.postMin80} dari ${computed.totalEval} peserta mencapai nilai akhir minimal 80.`
           : ''
@@ -579,7 +608,7 @@ export default function TrainingReportPage() {
   // ============================================================================
   function openEmailDialog() {
     if (isEditMode) return;
-    const defaultSubject = `Laporan Giat Training ${computed.judul} – ${computed.site}`;
+    const defaultSubject = `Laporan Giat Training ${effectiveJudul || '-'} – ${effectiveSite || '-'}`;
     setEmailForms((prev) => {
       if (prev.length === 0) {
         return [
@@ -595,7 +624,7 @@ export default function TrainingReportPage() {
           },
         ];
       }
-      // Sinkronkan Kartu #1 dengan HTML & Edit Info terbaru
+      // Sinkronkan Kartu #1 dengan HTML terbaru
       return prev.map((f, idx) =>
         idx === 0
           ? {
@@ -625,7 +654,7 @@ export default function TrainingReportPage() {
         recipient: effectiveRecipient,
         cc: '',
         bcc: '',
-        subject: `Laporan Giat Training ${computed.judul} – ${computed.site}`,
+        subject: `Laporan Giat Training ${effectiveJudul || '-'} – ${effectiveSite || '-'}`,
         replyTo: '',
         pemateri: meta.pemateri || '',
       };
@@ -676,10 +705,10 @@ export default function TrainingReportPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           metaEksisting: {
-            namaTraining: computed.judul,
-            perusahaanSite: computed.site,
-            tanggal: computed.hariTanggal,
-            jumlahSesi: computed.sesiKeys.length ? `${computed.sesiKeys.length} sesi` : '-',
+            namaTraining: effectiveJudul,
+            perusahaanSite: effectiveSite,
+            tanggal: effectiveHariTanggal,
+            jumlahSesi: effectiveJumlahSesi,
           },
           ringkasanEvaluasi: {
             totalPesertaEvaluasi: computed.totalEval,
@@ -700,6 +729,8 @@ export default function TrainingReportPage() {
       if (!res.ok) throw new Error(data.error || 'Gagal memproses AI');
 
       setAiData(data);
+      setCustomJudul(null);
+      setCustomSite(null);
       setCustomSummary(null);
       setCustomGoals(null);
       setCustomSubmateri(null);
@@ -727,8 +758,8 @@ export default function TrainingReportPage() {
 
   function handleDownloadHtml() {
     if (!reportRef.current || isEditMode) return;
-    const html = buildCleanReportHtml(reportRef.current, computed.judul);
-    const nama = (computed.judul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
+    const html = buildCleanReportHtml(reportRef.current, effectiveJudul || 'Training');
+    const nama = (effectiveJudul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -761,8 +792,8 @@ export default function TrainingReportPage() {
     }
 
     setIsSendingEmail(true);
-    const cleanNama = (computed.judul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
-    const fullCleanHtml = buildCleanReportHtml(reportRef.current, computed.judul);
+    const cleanNama = (effectiveJudul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
+    const fullCleanHtml = buildCleanReportHtml(reportRef.current, effectiveJudul || 'Training');
     const inlinePhotos = [
       { cid: 'shelter_logo', base64: SHELTER_LOGO_BASE64 },
       ...photos.map((p, idx) => ({
@@ -782,7 +813,7 @@ export default function TrainingReportPage() {
         setSendingProgress(progressText);
         setStatus({ msg: progressText, type: '' });
 
-        const plainTextBody = `Yth. ${form.recipient},\n\nBersama email ini kami sampaikan Laporan Giat Training "${computed.judul}" yang dilaksanakan pada ${computed.hariTanggal}.\n\nHormat kami,\n${senderProfileName}\nPT Shelter Indonesia`;
+        const plainTextBody = `Yth. ${form.recipient},\n\nBersama email ini kami sampaikan Laporan Giat Training "${effectiveJudul || '-'}" yang dilaksanakan pada ${effectiveHariTanggal || '-'}.\n\nHormat kami,\n${senderProfileName}\nPT Shelter Indonesia`;
 
         const payload: SendEmailPayload & { trainingName: string; siteName: string } = {
           to: form.to.trim(),
@@ -801,8 +832,8 @@ export default function TrainingReportPage() {
           htmlFileName: `Laporan_Training_${cleanNama}.html`,
           htmlContent: fullCleanHtml,
           extraAttachments: [],
-          trainingName: computed.judul,
-          siteName: computed.site,
+          trainingName: effectiveJudul || '-',
+          siteName: effectiveSite || '-',
         };
 
         try {
@@ -866,6 +897,77 @@ export default function TrainingReportPage() {
 
   const isAnyProcessRunning = isReadingFile || isAiLoading || isSendingEmail;
 
+  // Baris Bagian 1: Informasi Pelaksanaan (semua bisa diedit langsung di Mode Edit)
+  const infoRows: {
+    label: string;
+    value: string;
+    placeholder: string;
+    onChange: (val: string) => void;
+    isPemateri?: boolean;
+  }[] = [
+    {
+      label: 'Perusahaan / Site',
+      value: effectiveSite,
+      placeholder: 'Nama Perusahaan / Site',
+      onChange: (v) => setCustomSite(v),
+    },
+    {
+      label: 'Entitas Pengelola',
+      value: meta.entitas,
+      placeholder: 'PT Shelter Indonesia',
+      onChange: (v) => setMeta((prev) => ({ ...prev, entitas: v })),
+    },
+    {
+      label: 'Hari & Tanggal',
+      value: effectiveHariTanggal,
+      placeholder: 'Contoh: Rabu, 21 Oktober 2026',
+      onChange: (v) => setCustomHariTanggal(v),
+    },
+    {
+      label: 'Nama Training',
+      value: effectiveJudul,
+      placeholder: 'Judul / Nama Training',
+      onChange: (v) => setCustomJudul(v),
+    },
+    {
+      label: 'Target Peserta',
+      value: meta.targetPeserta,
+      placeholder: 'Contoh: Site Coordinator / Security',
+      onChange: (v) => setMeta((prev) => ({ ...prev, targetPeserta: v })),
+    },
+    {
+      label: 'Metode',
+      value: meta.metode,
+      placeholder: 'Offline / Online / Hybrid',
+      onChange: (v) => setMeta((prev) => ({ ...prev, metode: v })),
+    },
+    {
+      label: 'Jumlah Sesi',
+      value: effectiveJumlahSesi,
+      placeholder: 'Contoh: 2 sesi',
+      onChange: (v) => setCustomJumlahSesi(v),
+    },
+    {
+      label: 'Pelaksanaan Sesi',
+      value: effectiveWaktuSesi,
+      placeholder: 'Contoh: 21 & 23 Oktober 2026 atau 09.00 - 12.00 WIB',
+      onChange: (v) => setCustomWaktuSesi(v),
+    },
+    {
+      label: 'Evaluasi',
+      value: effectiveEvaluasi,
+      placeholder: 'Contoh: Pre-test dan post-test, masing-masing 20 soal',
+      onChange: (v) => setCustomEvaluasi(v),
+    },
+    {
+      label: 'Pemateri',
+      value: meta.pemateri,
+      placeholder: 'Nama Pemateri',
+      onChange: (v) => setMeta((prev) => ({ ...prev, pemateri: v })),
+      isPemateri: true,
+    },
+  ];
+
   // ============================================================================
   // 4. RENDER UI
   // ============================================================================
@@ -918,7 +1020,7 @@ export default function TrainingReportPage() {
             )}
           </div>
 
-          {/* Baris Bawah: Toolbar Alur Kerja (HANYA TAMPIL SETELAH LOGIN) */}
+          {/* Baris Bawah: Toolbar Alur Kerja 3 Langkah (HANYA TAMPIL SETELAH LOGIN) */}
           {isLoggedIn && (
             <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/15 pt-2.5">
               {/* Grup 1: Input & Koreksi */}
@@ -936,27 +1038,12 @@ export default function TrainingReportPage() {
               <button
                 type="button"
                 onClick={() => {
-                  setDraftMeta({
-                    ...meta,
-                    site: computed.site === '-' ? '' : computed.site,
-                    namaTraining: computed.judul === '-' ? '' : computed.judul,
-                  });
-                  setMetaModalOpen(true);
-                }}
-                className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-bold text-white transition-colors hover:bg-white/25"
-              >
-                2. Edit Info
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
                   setDownloadMenuOpen(false);
                   setIsEditMode((prev) => {
                     const next = !prev;
                     setStatus({
                       msg: next
-                        ? 'Mode Edit aktif. Koreksi teks pada kotak bergaris putus-putus, lalu klik "✓ Selesai Edit".'
+                        ? 'Mode Edit aktif. Edit informasi & isi laporan di kotak bergaris putus-putus, lalu klik "✓ Selesai Edit".'
                         : 'Perubahan teks tersimpan. Laporan siap diunduh atau dikirim.',
                       type: next ? '' : 'ok',
                     });
@@ -969,7 +1056,7 @@ export default function TrainingReportPage() {
                     : 'bg-white/15 hover:bg-white/25'
                 }`}
               >
-                {isEditMode ? '✓ Selesai Edit' : '✎ Mode Edit'}
+                {isEditMode ? '✓ Selesai Edit' : '2. Mode Edit'}
               </button>
 
               <span className="mx-0.5 hidden h-5 w-px bg-white/20 sm:inline-block" />
@@ -1049,7 +1136,7 @@ export default function TrainingReportPage() {
               </span>
             ) : isEditMode ? (
               <span className="font-semibold text-white">
-                ✎ MODE EDIT AKTIF — Klik kotak bergaris putus-putus untuk memperbaiki teks. Klik "✓ Selesai Edit" sebelum mengunduh atau mengirim email.
+                ✎ MODE EDIT AKTIF — Klik kotak bergaris putus-putus untuk memperbaiki informasi & teks laporan. Klik "✓ Selesai Edit" sebelum mengunduh atau mengirim email.
               </span>
             ) : (
               <>
@@ -1169,10 +1256,10 @@ export default function TrainingReportPage() {
                         marginTop: '6px',
                       }}
                     >
-                      {computed.judul.toUpperCase()}
+                      {(effectiveJudul || '-').toUpperCase()}
                     </div>
                     <div style={{ fontSize: '14px', color: '#cbd6f7', marginTop: '6px', fontWeight: 600 }}>
-                      {computed.site}
+                      {effectiveSite || '-'}
                     </div>
                   </td>
                   <td style={{ textAlign: 'right', verticalAlign: 'middle', whiteSpace: 'nowrap' }}>
@@ -1251,8 +1338,8 @@ export default function TrainingReportPage() {
 
               <div style={{ fontSize: '14.5px', lineHeight: '22px', color: '#475569', textAlign: 'justify' }}>
                 Bersama email ini kami sampaikan Laporan Giat Training{' '}
-                <strong style={{ color: '#132879' }}>"{computed.judul}"</strong> yang dilaksanakan pada{' '}
-                <strong style={{ color: '#132879' }}>{computed.hariTanggal}</strong>.
+                <strong style={{ color: '#132879' }}>"{effectiveJudul || '-'}"</strong> yang dilaksanakan pada{' '}
+                <strong style={{ color: '#132879' }}>{effectiveHariTanggal || '-'}</strong>.
               </div>
             </div>
 
@@ -1411,7 +1498,7 @@ export default function TrainingReportPage() {
               </table>
             </div>
 
-            {/* SEGMEN 1. INFORMASI PELAKSANAAN */}
+            {/* SEGMEN 1. INFORMASI PELAKSANAAN (SEMUA BARIS BISA DIEDIT DI MODE EDIT) */}
             <div
               className="v9-card"
               style={{
@@ -1422,50 +1509,51 @@ export default function TrainingReportPage() {
                 marginTop: '14px',
               }}
             >
-              <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', marginBottom: '12px' }}>
-                1. Informasi Pelaksanaan
+              <div className="mb-3 flex items-center justify-between">
+                <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', margin: 0 }}>
+                  1. Informasi Pelaksanaan
+                </div>
+                {isEditMode && hasInfoOverrides && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomSite(null);
+                      setCustomJudul(null);
+                      setCustomHariTanggal(null);
+                      setCustomJumlahSesi(null);
+                      setCustomWaktuSesi(null);
+                      setCustomEvaluasi(null);
+                    }}
+                    className="rounded bg-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-300"
+                  >
+                    Reset Default
+                  </button>
+                )}
               </div>
+
               <table className="v9-keyrows" cellPadding={0} cellSpacing={0} role="presentation" width="100%">
                 <tbody>
-                  {[
-                    ['Perusahaan / Site', computed.site],
-                    ['Entitas Pengelola', computed.entitas],
-                    ['Hari & Tanggal', computed.hariTanggal],
-                    ['Nama Training', computed.judul],
-                    ['Target Peserta', meta.targetPeserta || '-'],
-                    ['Metode', meta.metode || 'Offline'],
-                    ['Jumlah Sesi', computed.sesiKeys.length ? `${computed.sesiKeys.length} sesi` : '-'],
-                    ['Pelaksanaan Sesi', meta.waktuSesi || computed.tanggalRingkas],
-                    [
-                      'Evaluasi',
-                      testRows.length
-                        ? `Pre-test dan post-test, masing-masing ${computed.jumlahSoal} soal`
-                        : computed.postScores.length
-                        ? 'Post-test'
-                        : '-',
-                    ],
-                    ['Pemateri', meta.pemateri || '-'],
-                  ].map(([label, val], idx) => (
-                    <tr key={label}>
+                  {infoRows.map((row, idx) => (
+                    <tr key={row.label}>
                       <th
                         style={{
                           borderTop: idx === 0 ? 0 : '1px solid #e7ebf2',
-                          padding: '8px 8px 8px 0',
+                          padding: isEditMode ? '9px 10px 9px 0' : '8px 8px 8px 0',
                           color: '#67768f',
                           fontSize: '14px',
                           fontWeight: 600,
                           textAlign: 'left',
-                          verticalAlign: 'top',
+                          verticalAlign: isEditMode ? 'middle' : 'top',
                           width: '35%',
                         }}
                       >
-                        {label}
+                        {row.label}
                       </th>
                       <td
-                        data-email-pemateri={label === 'Pemateri' ? 'true' : undefined}
+                        data-email-pemateri={row.isPemateri ? 'true' : undefined}
                         style={{
                           borderTop: idx === 0 ? 0 : '1px solid #e7ebf2',
-                          padding: '8px 0',
+                          padding: isEditMode ? '5px 0' : '8px 0',
                           color: '#25344d',
                           fontSize: '14px',
                           fontWeight: 700,
@@ -1473,7 +1561,17 @@ export default function TrainingReportPage() {
                           verticalAlign: 'top',
                         }}
                       >
-                        {val}
+                        {isEditMode ? (
+                          <input
+                            type="text"
+                            value={row.value === '-' ? '' : row.value}
+                            onChange={(e) => row.onChange(e.target.value)}
+                            placeholder={row.placeholder}
+                            className={`${EDIT_INPUT_CLS} py-1 text-sm font-bold text-[#25344d]`}
+                          />
+                        ) : (
+                          row.value.trim() || '-'
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -2138,7 +2236,7 @@ export default function TrainingReportPage() {
               textAlign: 'center',
             }}
           >
-            Laporan {computed.judul} • {computed.tanggalRingkas} • {computed.site}
+            Laporan {effectiveJudul || '-'} • {computed.tanggalRingkas} • {effectiveSite || '-'}
           </div>
         </div>
       </div>
@@ -2155,12 +2253,18 @@ export default function TrainingReportPage() {
           setTestRows([]);
           setRawExcelFiles([]);
           setCustomAttendanceNames({});
+          setCustomHariTanggal(null);
+          setCustomJumlahSesi(null);
+          setCustomWaktuSesi(null);
+          setCustomEvaluasi(null);
           setStatus({ msg: 'Data Excel direset.', type: '' });
         }}
         onClearPpt={() => {
           setPptSlides([]);
           setRawPptFile(null);
           setAiData(null);
+          setCustomJudul(null);
+          setCustomSite(null);
           setCustomSummary(null);
           setCustomGoals(null);
           setCustomSubmateri(null);
@@ -2187,79 +2291,6 @@ export default function TrainingReportPage() {
 
       {/* MODAL RIWAYAT */}
       <HistoryModal open={historyModalOpen} onClose={() => setHistoryModalOpen(false)} />
-
-      {/* MODAL EDIT INFO */}
-      {metaModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print:hidden">
-          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-2xl">
-            <div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3">
-              <div>
-                <h3 className="text-base font-extrabold text-[#132879]">Edit Informasi Pelaksanaan</h3>
-                <p className="text-xs text-slate-500">Perubahan di sini otomatis memperbarui kop dan tabel informasi.</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMetaModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-              {(
-                [
-                  ['Entitas Pengelola', 'entitas'],
-                  ['Perusahaan / Site', 'site'],
-                  ['Nama Training', 'namaTraining'],
-                  ['Target Peserta', 'targetPeserta'],
-                  ['Metode', 'metode'],
-                  ['Pemateri', 'pemateri'],
-                  ['Pelaksanaan Sesi (Jam)', 'waktuSesi'],
-                ] as [string, keyof ReportMeta][]
-              ).map(([label, key]) => (
-                <div key={key}>
-                  <label className="mb-1 block font-bold text-slate-700">{label}</label>
-                  <input
-                    type="text"
-                    value={draftMeta[key]}
-                    onChange={(e) => setDraftMeta({ ...draftMeta, [key]: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                  />
-                </div>
-              ))}
-              <div className="sm:col-span-2">
-                <label className="mb-1 block font-bold text-slate-700">Ringkasan Tujuan & Fokus Training</label>
-                <textarea
-                  rows={3}
-                  value={draftMeta.tujuan}
-                  onChange={(e) => setDraftMeta({ ...draftMeta, tujuan: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                />
-              </div>
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setMetaModalOpen(false)}
-                className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMeta(draftMeta);
-                  setMetaModalOpen(false);
-                  setStatus({ msg: 'Informasi pelaksanaan diperbarui.', type: 'ok' });
-                }}
-                className="rounded-lg bg-[#2755b8] px-4 py-2 text-xs font-bold text-white hover:bg-[#1b368f]"
-              >
-                Simpan Perubahan
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* MODAL KIRIM EMAIL (MULTI-FORM PENERIMA TERPISAH, TANPA LAMPIRAN) */}
       {emailModalOpen && (
@@ -2346,8 +2377,8 @@ export default function TrainingReportPage() {
                       <div className="font-bold text-[#132879]">Yth. {form.recipient || '-'},</div>
                       <div className="mt-0.5">
                         Bersama email ini kami sampaikan Laporan Giat Training{' '}
-                        <b className="text-slate-800">"{computed.judul}"</b> yang dilaksanakan pada{' '}
-                        <b className="text-slate-800">{computed.hariTanggal}</b>.
+                        <b className="text-slate-800">"{effectiveJudul || '-'}"</b> yang dilaksanakan pada{' '}
+                        <b className="text-slate-800">{effectiveHariTanggal || '-'}</b>.
                       </div>
                     </div>
                   </div>
@@ -2446,7 +2477,7 @@ export default function TrainingReportPage() {
                   type="button"
                   disabled={isSendingEmail}
                   onClick={() => setEmailModalOpen(false)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
                 >
                   Batal
                 </button>
