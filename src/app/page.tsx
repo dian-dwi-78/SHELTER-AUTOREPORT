@@ -22,6 +22,7 @@ import {
   dateKey,
   fileToBase64,
   fmtDateFull,
+  fmtDateListCompact,
   fmtDateMed,
   fmtDateShort,
   fmtNum,
@@ -42,6 +43,17 @@ type EditableSubmateri = {
 type EditableAnalisis = {
   judul: string;
   isi: string;
+};
+
+type EmailRecipientForm = {
+  id: string;
+  recipient: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  replyTo: string;
+  pemateri: string;
 };
 
 type SessionWithAuthError = {
@@ -110,6 +122,7 @@ export default function TrainingReportPage() {
   const [isReadingFile, setIsReadingFile] = useState(false);
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
+  const [sendingProgress, setSendingProgress] = useState('');
 
   // Modal & Dropdown states
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -119,17 +132,12 @@ export default function TrainingReportPage() {
   const [metaModalOpen, setMetaModalOpen] = useState(false);
   const [draftMeta, setDraftMeta] = useState<ReportMeta>(meta);
 
+  // Multi-form penerima email
   const [emailModalOpen, setEmailModalOpen] = useState(false);
-  const [emailForm, setEmailForm] = useState({
-    to: '',
-    cc: '',
-    bcc: '',
-    replyTo: '',
-    subject: '',
-  });
+  const [emailForms, setEmailForms] = useState<EmailRecipientForm[]>([]);
 
   // ============================================================================
-  // AUTO-LOGOUT SAAT REFRESH TOKEN GOOGLE GAGAL / HABIS (OPSI A)
+  // AUTO-LOGOUT SAAT REFRESH TOKEN GOOGLE GAGAL / HABIS
   // ============================================================================
   useEffect(() => {
     if (hasTokenError) {
@@ -418,7 +426,8 @@ export default function TrainingReportPage() {
 
     const sesiKeys = Object.keys(sesiMap).sort();
     const validDates = sesiKeys.filter((k) => k !== 'Tanpa Tanggal');
-    const tanggalRingkas = validDates.length ? validDates.map(fmtDateMed).join(' & ') : '-';
+    // Format tanggal ringkas (bulan/tahun sama cukup disebut sekali, atau rentang berurutan)
+    const tanggalRingkas = fmtDateListCompact(validDates);
     const hariTanggal = validDates.length ? validDates.map(fmtDateFull).join(' dan ') : '-';
 
     const contentSlides = pptSlides.slice(1).filter((s) => !/^terima kasih$/i.test(stripEmoji(s.title)));
@@ -566,7 +575,84 @@ export default function TrainingReportPage() {
   }
 
   // ============================================================================
-  // 3. CALL API GEMINI & EMAIL
+  // 2C. HELPER MULTI-FORM PENERIMA EMAIL
+  // ============================================================================
+  function openEmailDialog() {
+    if (isEditMode) return;
+    const defaultSubject = `Laporan Giat Training ${computed.judul} – ${computed.site}`;
+    setEmailForms((prev) => {
+      if (prev.length === 0) {
+        return [
+          {
+            id: `rec-${Date.now()}`,
+            recipient: effectiveRecipient,
+            to: '',
+            cc: '',
+            bcc: '',
+            subject: defaultSubject,
+            replyTo: '',
+            pemateri: meta.pemateri || '',
+          },
+        ];
+      }
+      // Sinkronkan Kartu #1 dengan HTML & Edit Info terbaru
+      return prev.map((f, idx) =>
+        idx === 0
+          ? {
+              ...f,
+              recipient: effectiveRecipient,
+              pemateri: meta.pemateri || '',
+              subject: f.subject || defaultSubject,
+            }
+          : f
+      );
+    });
+    setEmailModalOpen(true);
+  }
+
+  function updateEmailFormAt(idx: number, patch: Partial<EmailRecipientForm>) {
+    setEmailForms((prev) => prev.map((f, i) => (i === idx ? { ...f, ...patch } : f)));
+    // Sinkronisasi 2 arah Kartu #1 -> HTML & meta
+    if (idx === 0) {
+      if (patch.recipient !== undefined) setCustomRecipient(patch.recipient);
+      if (patch.pemateri !== undefined) setMeta((prev) => ({ ...prev, pemateri: patch.pemateri ?? '' }));
+    }
+  }
+
+  function addEmailRecipientForm() {
+    setEmailForms((prev) => {
+      const base = prev[0] ?? {
+        recipient: effectiveRecipient,
+        cc: '',
+        bcc: '',
+        subject: `Laporan Giat Training ${computed.judul} – ${computed.site}`,
+        replyTo: '',
+        pemateri: meta.pemateri || '',
+      };
+      // Otomatis salin template dari Penerima #1 (termasuk CC, BCC, Subjek, Reply-To, & Pemateri)
+      return [
+        ...prev,
+        {
+          id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          recipient: base.recipient,
+          to: '',
+          cc: base.cc,
+          bcc: base.bcc,
+          subject: base.subject,
+          replyTo: base.replyTo,
+          pemateri: base.pemateri,
+        },
+      ];
+    });
+  }
+
+  function removeEmailRecipientForm(idx: number) {
+    if (idx === 0) return;
+    setEmailForms((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  // ============================================================================
+  // 3. CALL API GEMINI & PENGIRIMAN EMAIL TERPISAH PER KARTU
   // ============================================================================
   async function handleSaveUploadAndRefine() {
     setUploadModalError(null);
@@ -653,16 +739,7 @@ export default function TrainingReportPage() {
     setStatus({ msg: `File Laporan_Training_${nama}.html berhasil diunduh.`, type: 'ok' });
   }
 
-  function openEmailDialog() {
-    if (isEditMode) return;
-    setEmailForm((prev) => ({
-      ...prev,
-      subject: `Laporan Giat Training ${computed.judul} – ${computed.site}`,
-    }));
-    setEmailModalOpen(true);
-  }
-
-  async function handleSendEmail() {
+  async function handleSendAllEmails() {
     if (!session?.user?.email) {
       alert('Silakan login dengan akun Google terlebih dahulu sebelum mengirim email.');
       return;
@@ -672,69 +749,118 @@ export default function TrainingReportPage() {
       alert('Sesi akses Gmail sudah berakhir. Silakan klik LOGIN GOOGLE kembali.');
       return;
     }
-    if (!emailForm.to.trim() || !emailForm.subject.trim()) {
-      alert('Mohon lengkapi alamat email tujuan (To) dan Subjek.');
-      return;
+    if (!reportRef.current || emailForms.length === 0) return;
+
+    // Validasi seluruh kartu sebelum mulai kirim
+    for (let i = 0; i < emailForms.length; i++) {
+      const f = emailForms[i];
+      if (!f.to.trim() || !f.subject.trim()) {
+        alert(`Mohon lengkapi alamat email tujuan (To) dan Subjek pada Penerima #${i + 1}.`);
+        return;
+      }
     }
-    if (!reportRef.current) return;
 
     setIsSendingEmail(true);
-    setStatus({ msg: `Mengirim email laporan ke ${emailForm.to}...`, type: '' });
+    const cleanNama = (computed.judul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
+    const fullCleanHtml = buildCleanReportHtml(reportRef.current, computed.judul);
+    const inlinePhotos = [
+      { cid: 'shelter_logo', base64: SHELTER_LOGO_BASE64 },
+      ...photos.map((p, idx) => ({
+        cid: `foto_${idx}`,
+        base64: String(p.src || '').split(',')[1] || '',
+      })),
+    ];
+
+    const succeeded: string[] = [];
+    const failedItems: { form: EmailRecipientForm; error: string }[] = [];
+    let authExpired = false;
 
     try {
-      const cleanNama = (computed.judul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
-      const fullCleanHtml = buildCleanReportHtml(reportRef.current, computed.judul);
-      const plainTextBody = `Yth. ${effectiveRecipient},\n\nBersama email ini kami sampaikan Laporan Giat Training "${computed.judul}" yang dilaksanakan pada ${computed.hariTanggal}.\n\nHormat kami,\n${senderProfileName}\nPT Shelter Indonesia`;
+      for (let i = 0; i < emailForms.length; i++) {
+        const form = emailForms[i];
+        const progressText = `Mengirim ${i + 1} dari ${emailForms.length} (${form.to.trim()})...`;
+        setSendingProgress(progressText);
+        setStatus({ msg: progressText, type: '' });
 
-      const payload: SendEmailPayload & { trainingName: string; siteName: string } = {
-        to: emailForm.to,
-        cc: emailForm.cc,
-        bcc: emailForm.bcc,
-        senderName: senderProfileName,
-        replyTo: emailForm.replyTo,
-        subject: emailForm.subject,
-        body: plainTextBody,
-        emailHtmlBody: buildEmailInlineHtml(reportRef.current, photos),
-        inlinePhotos: [
-          { cid: 'shelter_logo', base64: SHELTER_LOGO_BASE64 },
-          ...photos.map((p, idx) => ({
-            cid: `foto_${idx}`,
-            base64: String(p.src || '').split(',')[1] || '',
-          })),
-        ],
-        attachHtml: false,
-        htmlFileName: `Laporan_Training_${cleanNama}.html`,
-        htmlContent: fullCleanHtml,
-        extraAttachments: [],
-        trainingName: computed.judul,
-        siteName: computed.site,
-      };
+        const plainTextBody = `Yth. ${form.recipient},\n\nBersama email ini kami sampaikan Laporan Giat Training "${computed.judul}" yang dilaksanakan pada ${computed.hariTanggal}.\n\nHormat kami,\n${senderProfileName}\nPT Shelter Indonesia`;
 
-      const res = await fetch('/api/send-email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+        const payload: SendEmailPayload & { trainingName: string; siteName: string } = {
+          to: form.to.trim(),
+          cc: form.cc.trim(),
+          bcc: form.bcc.trim(),
+          senderName: senderProfileName,
+          replyTo: form.replyTo.trim(),
+          subject: form.subject.trim(),
+          body: plainTextBody,
+          emailHtmlBody: buildEmailInlineHtml(reportRef.current, photos, {
+            recipient: form.recipient,
+            pemateri: form.pemateri,
+          }),
+          inlinePhotos,
+          attachHtml: false,
+          htmlFileName: `Laporan_Training_${cleanNama}.html`,
+          htmlContent: fullCleanHtml,
+          extraAttachments: [],
+          trainingName: computed.judul,
+          siteName: computed.site,
+        };
 
-      const data = await res.json();
-      if (!res.ok) {
-        if (res.status === 401 || String(data.error || '').includes('401')) {
-          setEmailModalOpen(false);
-          await signOut({ redirect: false });
-          throw new Error('Sesi akses Gmail sudah kedaluwarsa. Anda telah otomatis keluar—silakan LOGIN GOOGLE kembali.');
+        try {
+          const res = await fetch('/api/send-email', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+
+          if (!res.ok) {
+            if (res.status === 401 || String(data.error || '').includes('401')) {
+              authExpired = true;
+              break;
+            }
+            failedItems.push({ form, error: data.error || 'Gagal mengirim email' });
+          } else {
+            succeeded.push(form.to.trim());
+          }
+        } catch (err: unknown) {
+          failedItems.push({
+            form,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
-        throw new Error(data.error || 'Gagal mengirim email');
       }
 
-      setEmailModalOpen(false);
-      setStatus({ msg: data.message, type: 'ok' });
-      alert(data.message);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      setStatus({ msg: `Gagal mengirim email: ${errMsg}`, type: 'err' });
-      alert(`Gagal mengirim email: ${errMsg}`);
+      if (authExpired) {
+        setEmailModalOpen(false);
+        await signOut({ redirect: false });
+        const msg = 'Sesi akses Gmail sudah kedaluwarsa. Anda telah otomatis keluar—silakan LOGIN GOOGLE kembali.';
+        setStatus({ msg, type: 'err' });
+        alert(msg);
+        return;
+      }
+
+      if (failedItems.length === 0) {
+        const msg =
+          succeeded.length === 1
+            ? `Email laporan berhasil dikirim ke ${succeeded[0]}.`
+            : `${succeeded.length} email laporan berhasil dikirim secara terpisah (${succeeded.join(', ')}).`;
+        setEmailModalOpen(false);
+        setStatus({ msg, type: 'ok' });
+        alert(msg);
+      } else {
+        // Sisakan hanya kartu yang gagal agar user bisa perbaiki & kirim ulang tanpa dobel
+        setEmailForms(failedItems.map((x) => x.form));
+        const failDetail = failedItems.map((x) => `- ${x.form.to}: ${x.error}`).join('\n');
+        const summaryMsg = `Terkirim: ${succeeded.length} email. Gagal: ${failedItems.length} email.\n\nDetail gagal:\n${failDetail}`;
+        setStatus({
+          msg: `Terkirim ${succeeded.length}, gagal ${failedItems.length} email. Periksa kartu yang tersisa.`,
+          type: 'err',
+        });
+        alert(summaryMsg);
+      }
     } finally {
       setIsSendingEmail(false);
+      setSendingProgress('');
     }
   }
 
@@ -1115,7 +1241,10 @@ export default function TrainingReportPage() {
                   )}
                 </div>
               ) : (
-                <div style={{ fontSize: '17px', fontWeight: 800, color: '#122476', marginBottom: '8px' }}>
+                <div
+                  data-email-recipient="true"
+                  style={{ fontSize: '17px', fontWeight: 800, color: '#122476', marginBottom: '8px' }}
+                >
                   Yth. {effectiveRecipient},
                 </div>
               )}
@@ -1333,6 +1462,7 @@ export default function TrainingReportPage() {
                         {label}
                       </th>
                       <td
+                        data-email-pemateri={label === 'Pemateri' ? 'true' : undefined}
                         style={{
                           borderTop: idx === 0 ? 0 : '1px solid #e7ebf2',
                           padding: '8px 0',
@@ -2131,138 +2261,208 @@ export default function TrainingReportPage() {
         </div>
       )}
 
-      {/* MODAL KIRIM EMAIL (TANPA LAMPIRAN, SINKRON 2 ARAH PENERIMA) */}
+      {/* MODAL KIRIM EMAIL (MULTI-FORM PENERIMA TERPISAH, TANPA LAMPIRAN) */}
       {emailModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print:hidden">
-          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
-            <div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3">
+          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            {/* Header Modal */}
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
               <div>
                 <h3 className="text-base font-extrabold text-[#132879]">Kirim Laporan via Email</h3>
-                <p className="text-xs text-slate-500">Laporan HTML dikirim langsung di dalam isi email.</p>
+                <p className="text-xs text-slate-500">
+                  Setiap kartu dikirim sebagai email terpisah dan dicatat terpisah di Riwayat.
+                </p>
               </div>
               <button
                 type="button"
+                disabled={isSendingEmail}
                 onClick={() => setEmailModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 disabled:opacity-40"
               >
                 ✕
               </button>
             </div>
 
-            <div className="mb-4 flex items-center justify-between rounded-xl border border-[#dfe8f6] bg-[#f8faff] px-3.5 py-2.5 text-xs">
-              <div>
-                <span className="text-slate-500">Pengirim aktif: </span>
-                <b className="text-[#132879]">{senderProfileName}</b>{' '}
-                <span className="text-slate-500">({session?.user?.email})</span>
-              </div>
-            </div>
-
-            <div className="space-y-3.5 text-xs">
-              {/* SECTION PENERIMA (2-WAY SYNC DENGAN HTML) */}
-              <div className="rounded-xl border border-[#d7e3f6] bg-[#f3f7ff] p-3.5">
-                <label className="mb-1.5 block font-bold text-[#132879]">
-                  Penerima Laporan (otomatis sinkron dengan kop & isi laporan)
-                </label>
-                <div className="flex items-center overflow-hidden rounded-lg border border-slate-300 bg-white focus-within:border-[#2755b8]">
-                  <span className="select-none border-r border-slate-200 bg-slate-100 px-3 py-2 font-extrabold text-[#132879]">
-                    Yth.
-                  </span>
-                  <input
-                    type="text"
-                    value={effectiveRecipient}
-                    onChange={(e) => setCustomRecipient(e.target.value)}
-                    placeholder="Nama / Jabatan Penerima (misal: Manajemen Site)"
-                    className="w-full px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none"
-                  />
+            {/* Body Scrollable */}
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#dfe8f6] bg-[#f8faff] px-3.5 py-2.5 text-xs">
+                <div>
+                  <span className="text-slate-500">Pengirim aktif: </span>
+                  <b className="text-[#132879]">{senderProfileName}</b>{' '}
+                  <span className="text-slate-500">({session?.user?.email})</span>
                 </div>
-                <div className="mt-2.5 rounded-lg border border-[#e1e7f0] bg-white p-2.5 text-[11.5px] leading-relaxed text-slate-600">
-                  <div className="font-bold text-[#132879]">Yth. {effectiveRecipient},</div>
-                  <div className="mt-1">
-                    Bersama email ini kami sampaikan Laporan Giat Training{' '}
-                    <b className="text-slate-800">"{computed.judul}"</b> yang dilaksanakan pada{' '}
-                    <b className="text-slate-800">{computed.hariTanggal}</b>.
+                <span className="rounded-full bg-[#eef4ff] px-2.5 py-0.5 text-[11px] font-bold text-[#132879]">
+                  {emailForms.length} pengiriman terpisah
+                </span>
+              </div>
+
+              {/* Daftar Kartu Form Penerima */}
+              {emailForms.map((form, idx) => (
+                <div
+                  key={form.id}
+                  className="space-y-3 rounded-xl border border-[#d7e3f6] bg-[#f8faff] p-4 text-xs"
+                >
+                  <div className="flex items-center justify-between border-b border-[#e1e7f0] pb-2">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded-md bg-[#132879] px-2 py-0.5 text-[11px] font-bold text-white">
+                        Penerima #{idx + 1}
+                      </span>
+                      {idx === 0 && (
+                        <span className="text-[11px] font-semibold text-[#3157b5]">
+                          Sinkron 2 arah dengan pratinjau HTML
+                        </span>
+                      )}
+                    </div>
+                    {idx > 0 && (
+                      <button
+                        type="button"
+                        disabled={isSendingEmail}
+                        onClick={() => removeEmailRecipientForm(idx)}
+                        className="rounded-md bg-rose-100 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-200 disabled:opacity-40"
+                      >
+                        Hapus
+                      </button>
+                    )}
                   </div>
-                  <div className="mt-2 border-t border-slate-100 pt-1.5 text-[11px] text-slate-500">
-                    Hormat kami, <b className="text-[#132879]">{senderProfileName}</b> · PT Shelter Indonesia
+
+                  {/* Sapaan Yth. + Pratinjau Pengantar */}
+                  <div>
+                    <label className="mb-1 block font-bold text-[#132879]">
+                      Penerima Laporan (Yth.)
+                    </label>
+                    <div className="flex items-center overflow-hidden rounded-lg border border-slate-300 bg-white focus-within:border-[#2755b8]">
+                      <span className="select-none border-r border-slate-200 bg-slate-100 px-3 py-2 font-extrabold text-[#132879]">
+                        Yth.
+                      </span>
+                      <input
+                        type="text"
+                        value={form.recipient}
+                        onChange={(e) => updateEmailFormAt(idx, { recipient: e.target.value })}
+                        placeholder="Nama / Jabatan Penerima (misal: Manajemen Site)"
+                        className="w-full px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none"
+                      />
+                    </div>
+                    <div className="mt-2 rounded-lg border border-[#e1e7f0] bg-white p-2.5 text-[11.5px] leading-relaxed text-slate-600">
+                      <div className="font-bold text-[#132879]">Yth. {form.recipient || '-'},</div>
+                      <div className="mt-0.5">
+                        Bersama email ini kami sampaikan Laporan Giat Training{' '}
+                        <b className="text-slate-800">"{computed.judul}"</b> yang dilaksanakan pada{' '}
+                        <b className="text-slate-800">{computed.hariTanggal}</b>.
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Alamat Email Tujuan & Pemateri */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block font-bold text-slate-700">Kepada (To) *</label>
+                      <input
+                        type="text"
+                        value={form.to}
+                        onChange={(e) => updateEmailFormAt(idx, { to: e.target.value })}
+                        placeholder="manajemen@perusahaan.com"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-[#2755b8] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-bold text-slate-700">Pemateri</label>
+                      <input
+                        type="text"
+                        value={form.pemateri}
+                        onChange={(e) => updateEmailFormAt(idx, { pemateri: e.target.value })}
+                        placeholder="Nama Pemateri"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-[#2755b8] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* CC & BCC */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block font-bold text-slate-700">CC (opsional)</label>
+                      <input
+                        type="text"
+                        value={form.cc}
+                        onChange={(e) => updateEmailFormAt(idx, { cc: e.target.value })}
+                        placeholder="cc1@perusahaan.com"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-[#2755b8] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-bold text-slate-700">BCC (opsional)</label>
+                      <input
+                        type="text"
+                        value={form.bcc}
+                        onChange={(e) => updateEmailFormAt(idx, { bcc: e.target.value })}
+                        placeholder="bcc1@perusahaan.com"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-[#2755b8] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Subjek & Reply-To */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block font-bold text-slate-700">Subjek Email *</label>
+                      <input
+                        type="text"
+                        value={form.subject}
+                        onChange={(e) => updateEmailFormAt(idx, { subject: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-[#2755b8] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-bold text-slate-700">Reply-To (opsional)</label>
+                      <input
+                        type="email"
+                        value={form.replyTo}
+                        onChange={(e) => updateEmailFormAt(idx, { replyTo: e.target.value })}
+                        placeholder="balas-ke@perusahaan.com"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-[#2755b8] focus:outline-none"
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
+              ))}
 
-              <div>
-                <label className="mb-1 block font-bold text-slate-700">
-                  Kepada (To) * <span className="font-normal text-slate-400">(pisahkan koma jika lebih dari 1)</span>
-                </label>
-                <input
-                  type="text"
-                  value={emailForm.to}
-                  onChange={(e) => setEmailForm({ ...emailForm, to: e.target.value })}
-                  placeholder="manajemen1@perusahaan.com, manajemen2@perusahaan.com"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block font-bold text-slate-700">CC (opsional)</label>
-                  <input
-                    type="text"
-                    value={emailForm.cc}
-                    onChange={(e) => setEmailForm({ ...emailForm, cc: e.target.value })}
-                    placeholder="cc1@perusahaan.com"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-bold text-slate-700">BCC (opsional)</label>
-                  <input
-                    type="text"
-                    value={emailForm.bcc}
-                    onChange={(e) => setEmailForm({ ...emailForm, bcc: e.target.value })}
-                    placeholder="bcc1@perusahaan.com"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block font-bold text-slate-700">Subjek Email *</label>
-                  <input
-                    type="text"
-                    value={emailForm.subject}
-                    onChange={(e) => setEmailForm({ ...emailForm, subject: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-bold text-slate-700">Reply-To (opsional)</label>
-                  <input
-                    type="email"
-                    value={emailForm.replyTo}
-                    onChange={(e) => setEmailForm({ ...emailForm, replyTo: e.target.value })}
-                    placeholder="balas-ke@perusahaan.com"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
+              {/* Tombol Tambah Penerima */}
               <button
                 type="button"
-                onClick={() => setEmailModalOpen(false)}
-                className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                disabled={isSendingEmail}
+                onClick={addEmailRecipientForm}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-[#3157b5]/50 bg-[#f3f7ff] py-2.5 text-xs font-extrabold text-[#132879] transition-colors hover:border-[#3157b5] hover:bg-[#e8f0ff] disabled:opacity-50"
               >
-                Batal
+                + Tambah Penerima (Salin Template & Kirim Terpisah)
               </button>
-              <button
-                type="button"
-                disabled={isSendingEmail || !session?.user?.email}
-                onClick={handleSendEmail}
-                className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {isSendingEmail ? 'Mengirim...' : 'Kirim Sekarang'}
-              </button>
+            </div>
+
+            {/* Footer Modal */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-6 py-3.5">
+              <span className="text-[11px] font-semibold text-slate-500">
+                {sendingProgress || 'Tanda tangan otomatis memakai profil Google & PT Shelter Indonesia.'}
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={isSendingEmail}
+                  onClick={() => setEmailModalOpen(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isSendingEmail || !session?.user?.email}
+                  onClick={handleSendAllEmails}
+                  className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {isSendingEmail
+                    ? 'Mengirim...'
+                    : emailForms.length > 1
+                    ? `Kirim ${emailForms.length} Email Terpisah`
+                    : 'Kirim Sekarang'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

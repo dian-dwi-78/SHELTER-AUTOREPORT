@@ -14,10 +14,10 @@ export const SHELTER_LOGO_BASE64 =
 
 export function escapeHtml(str: unknown): string {
   const map: Record<string, string> = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
+    '&': '&',
+    '<': '<',
+    '>': '>',
+    '"': '"',
     "'": '&#39;',
   };
   return String(str == null ? '' : str).replace(/[&<>"']/g, (m) => map[m]);
@@ -81,6 +81,84 @@ export function fmtDateShort(key: string): string {
 export function fmtDateMed(key: string): string {
   const [y, m, d] = key.split('-').map(Number);
   return `${d} ${BULAN_ID[m - 1]} ${y}`;
+}
+
+function joinWithAmp(items: string[]): string {
+  if (items.length <= 1) return items[0] || '';
+  if (items.length === 2) return `${items[0]} & ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')} & ${items[items.length - 1]}`;
+}
+
+/**
+ * Format daftar tanggal (YYYY-MM-DD) secara ringkas:
+ * - Berurutan: "1 - 10 November 2029" atau "29 Oktober - 2 November 2026"
+ * - Bulan & tahun sama: "21 & 28 November 2026" atau "10, 15 & 21 November 2026"
+ * - Tahun sama, beda bulan: "28 Oktober & 2 November 2026"
+ * - Beda tahun: "28 Desember 2026 & 4 Januari 2027"
+ */
+export function fmtDateListCompact(keys: string[]): string {
+  const uniqueSorted = Array.from(new Set(keys.filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)))).sort();
+  if (uniqueSorted.length === 0) return '-';
+  if (uniqueSorted.length === 1) return fmtDateMed(uniqueSorted[0]);
+
+  const parsed = uniqueSorted.map((k) => {
+    const [y, m, d] = k.split('-').map(Number);
+    return { y, m, d, ms: Date.UTC(y, m - 1, d) };
+  });
+
+  // Cek apakah seluruh tanggal berurutan (selisih tepat 1 hari)
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+  let isConsecutive = true;
+  for (let i = 1; i < parsed.length; i++) {
+    if (parsed[i].ms - parsed[i - 1].ms !== ONE_DAY_MS) {
+      isConsecutive = false;
+      break;
+    }
+  }
+
+  if (isConsecutive) {
+    const first = parsed[0];
+    const last = parsed[parsed.length - 1];
+    if (first.y === last.y && first.m === last.m) {
+      return `${first.d} - ${last.d} ${BULAN_ID[first.m - 1]} ${first.y}`;
+    }
+    if (first.y === last.y) {
+      return `${first.d} ${BULAN_ID[first.m - 1]} - ${last.d} ${BULAN_ID[last.m - 1]} ${first.y}`;
+    }
+    return `${first.d} ${BULAN_ID[first.m - 1]} ${first.y} - ${last.d} ${BULAN_ID[last.m - 1]} ${last.y}`;
+  }
+
+  // Cek apakah semua di tahun yang sama
+  const allSameYear = parsed.every((p) => p.y === parsed[0].y);
+  const allSameMonth = allSameYear && parsed.every((p) => p.m === parsed[0].m);
+
+  if (allSameMonth) {
+    return `${joinWithAmp(parsed.map((p) => String(p.d)))} ${BULAN_ID[parsed[0].m - 1]} ${parsed[0].y}`;
+  }
+
+  if (allSameYear) {
+    const byMonth = new Map<number, number[]>();
+    parsed.forEach((p) => {
+      if (!byMonth.has(p.m)) byMonth.set(p.m, []);
+      byMonth.get(p.m)!.push(p.d);
+    });
+    const parts = Array.from(byMonth.entries()).map(
+      ([m, days]) => `${joinWithAmp(days.map(String))} ${BULAN_ID[m - 1]}`
+    );
+    return `${joinWithAmp(parts)} ${parsed[0].y}`;
+  }
+
+  // Beda tahun: kelompokkan per (tahun, bulan)
+  const byYearMonth = new Map<string, { y: number; m: number; days: number[] }>();
+  parsed.forEach((p) => {
+    const ym = `${p.y}-${p.m}`;
+    if (!byYearMonth.has(ym)) byYearMonth.set(ym, { y: p.y, m: p.m, days: [] });
+    byYearMonth.get(ym)!.days.push(p.d);
+  });
+  const parts = Array.from(byYearMonth.values()).map(
+    ({ y, m, days }) => `${joinWithAmp(days.map(String))} ${BULAN_ID[m - 1]} ${y}`
+  );
+  return joinWithAmp(parts);
 }
 
 export function fileToBase64(file: File): Promise<string> {
@@ -195,9 +273,27 @@ ${clone.outerHTML}
 </html>`;
 }
 
-export function buildEmailInlineHtml(wrapperEl: HTMLElement, photos: PhotoItem[]): string {
+export function buildEmailInlineHtml(
+  wrapperEl: HTMLElement,
+  photos: PhotoItem[],
+  overrides?: { recipient?: string; pemateri?: string }
+): string {
   const clone = wrapperEl.cloneNode(true) as HTMLElement;
   clone.querySelectorAll('.no-export').forEach((el) => el.remove());
+
+  // Override Yth. Penerima & Pemateri khusus per kartu pengiriman
+  if (overrides?.recipient !== undefined) {
+    const recEl = clone.querySelector('[data-email-recipient="true"]');
+    if (recEl) {
+      recEl.textContent = `Yth. ${overrides.recipient},`;
+    }
+  }
+  if (overrides?.pemateri !== undefined) {
+    const pemEl = clone.querySelector('[data-email-pemateri="true"]');
+    if (pemEl) {
+      pemEl.textContent = overrides.pemateri.trim() || '-';
+    }
+  }
 
   // Ganti logo base64 menjadi CID agar tampil mulus di Gmail
   const logoImg = clone.querySelector('img[data-shelter-logo="true"]');
