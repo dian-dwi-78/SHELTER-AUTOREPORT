@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import { signIn, signOut, useSession } from 'next-auth/react';
@@ -15,6 +15,7 @@ import type {
   SendEmailPayload,
 } from '@/types/report';
 import {
+  SHELTER_LOGO_BASE64,
   buildCleanReportHtml,
   buildEmailInlineHtml,
   compressImage,
@@ -43,23 +44,40 @@ type EditableAnalisis = {
   isi: string;
 };
 
+type SessionWithAuthError = {
+  user?: {
+    name?: string | null;
+    email?: string | null;
+    image?: string | null;
+  };
+  error?: 'RefreshTokenError';
+};
+
+const TOP_STRIP_COLORS = [
+  '#0a0e52', '#0d165c', '#122070', '#172b81', '#1b368f', '#20419e',
+  '#2851b0', '#3564c3', '#4777d4', '#5e8cdf', '#80aae9', '#aed0f5',
+];
+
 const EDIT_INPUT_CLS =
-  'w-full rounded border border-dashed border-blue-400 bg-blue-50/50 px-2 py-1 text-slate-800 focus:border-blue-600 focus:bg-white focus:outline-none';
+  'w-full rounded-md border border-dashed border-[#3157b5] bg-blue-50/60 px-2.5 py-1.5 text-slate-800 focus:border-[#132879] focus:bg-white focus:outline-none';
 
 export default function TrainingReportPage() {
-  const { data: session, status: sessionStatus } = useSession();
+  const { data: rawSession, status: sessionStatus } = useSession();
+  const session = rawSession as SessionWithAuthError | null;
   const isLoggedIn = Boolean(session?.user?.email);
+  const hasTokenError = session?.error === 'RefreshTokenError';
+  const senderProfileName = session?.user?.name?.trim() || session?.user?.email || 'Tim Training';
   const reportRef = useRef<HTMLDivElement>(null);
 
   const [meta, setMeta] = useState<ReportMeta>({
-    entitas: 'PT Shelter Indonesia Gemilang',
+    entitas: 'PT Shelter Indonesia',
     site: '',
     namaTraining: '',
     targetPeserta: '',
     metode: 'Offline',
     pemateri: '',
     waktuSesi: '',
-    ttd: 'Tim Training',
+    ttd: '',
     tujuan: '',
   });
 
@@ -72,11 +90,10 @@ export default function TrainingReportPage() {
   const [aiData, setAiData] = useState<AiNarrativeResponse | null>(null);
 
   // ============================================================================
-  // INLINE EDIT MODE & OVERRIDE STATES
+  // INLINE EDIT MODE & OVERRIDE STATES (TERMASUK 2-WAY SYNC PENERIMA)
   // ============================================================================
   const [isEditMode, setIsEditMode] = useState(false);
-  const [customGreeting, setCustomGreeting] = useState<string | null>(null);
-  const [customIntro, setCustomIntro] = useState<string | null>(null);
+  const [customRecipient, setCustomRecipient] = useState<string | null>(null);
   const [customSummary, setCustomSummary] = useState<string | null>(null);
   const [customGoals, setCustomGoals] = useState<string[] | null>(null);
   const [customSubmateri, setCustomSubmateri] = useState<EditableSubmateri[] | null>(null);
@@ -87,7 +104,7 @@ export default function TrainingReportPage() {
 
   // Process & Status indicators
   const [status, setStatus] = useState<{ msg: string; type: '' | 'ok' | 'err' }>({
-    msg: 'Siap. Klik "Upload File" untuk mulai menyusun laporan.',
+    msg: 'Siap. Mulai dengan klik "Upload File" untuk menyusun laporan.',
     type: '',
   });
   const [isReadingFile, setIsReadingFile] = useState(false);
@@ -107,14 +124,22 @@ export default function TrainingReportPage() {
     to: '',
     cc: '',
     bcc: '',
-    senderName: 'PT Shelter Indonesia Gemilang',
     replyTo: '',
     subject: '',
-    body: '',
-    attachHtml: false,
-    attachExcel: false,
-    attachPpt: false,
   });
+
+  // ============================================================================
+  // AUTO-LOGOUT SAAT REFRESH TOKEN GOOGLE GAGAL / HABIS (OPSI A)
+  // ============================================================================
+  useEffect(() => {
+    if (hasTokenError) {
+      setStatus({
+        msg: 'Sesi Google telah berakhir. Anda otomatis keluar—silakan klik LOGIN GOOGLE kembali.',
+        type: 'err',
+      });
+      signOut({ redirect: false });
+    }
+  }, [hasTokenError]);
 
   // ============================================================================
   // 1. PARSE EXCEL, PPTX, FOTO
@@ -282,7 +307,7 @@ export default function TrainingReportPage() {
       )
     );
     const site = meta.site || (sites.length ? sites.slice(0, 3).join(', ') : '-');
-    const entitas = meta.entitas || 'PT Shelter Indonesia Gemilang';
+    const entitas = meta.entitas || 'PT Shelter Indonesia';
 
     const byNik = new Map<
       string,
@@ -408,11 +433,8 @@ export default function TrainingReportPage() {
   // ============================================================================
   // 2B. NILAI EFEKTIF (AUTO-SYNC DEFAULT VS CUSTOM EDIT USER)
   // ============================================================================
-  const defaultGreeting = `Yth. Bapak/Ibu Manajemen${computed.site !== '-' ? ` ${computed.site}` : ''},`;
-  const effectiveGreeting = customGreeting !== null ? customGreeting : defaultGreeting;
-
-  const defaultIntroPlain = `Bersama laporan ini kami sampaikan dokumentasi pelaksanaan ${computed.judul} pada tanggal ${computed.tanggalRingkas}, beserta ringkasan materi, evaluasi pemahaman peserta, serta daftar hadir per sesi.`;
-  const effectiveIntro = customIntro !== null ? customIntro : defaultIntroPlain;
+  const defaultRecipient = computed.site !== '-' ? `Manajemen ${computed.site}` : 'Manajemen';
+  const effectiveRecipient = customRecipient !== null ? customRecipient : defaultRecipient;
 
   const defaultSummary = aiData?.ringkasanFokus
     ? stripEmoji(aiData.ringkasanFokus)
@@ -544,7 +566,7 @@ export default function TrainingReportPage() {
   }
 
   // ============================================================================
-  // 3. CALL API GEMINI (DIPICU TOMBOL SIMPAN DI MODAL UPLOAD) & EMAIL
+  // 3. CALL API GEMINI & EMAIL
   // ============================================================================
   async function handleSaveUploadAndRefine() {
     setUploadModalError(null);
@@ -592,7 +614,6 @@ export default function TrainingReportPage() {
       if (!res.ok) throw new Error(data.error || 'Gagal memproses AI');
 
       setAiData(data);
-      // Reset override narasi agar hasil AI terbaru langsung tampil
       setCustomSummary(null);
       setCustomGoals(null);
       setCustomSubmateri(null);
@@ -636,9 +657,7 @@ export default function TrainingReportPage() {
     if (isEditMode) return;
     setEmailForm((prev) => ({
       ...prev,
-      senderName: computed.entitas,
       subject: `Laporan Giat Training ${computed.judul} – ${computed.site}`,
-      body: `${effectiveGreeting}\n\nBersama email ini kami sampaikan Laporan Giat Training "${computed.judul}" yang dilaksanakan pada ${computed.hariTanggal}.\n\nHormat kami,\n${meta.ttd || 'Tim Training'}\n${computed.entitas}`,
     }));
     setEmailModalOpen(true);
   }
@@ -646,6 +665,11 @@ export default function TrainingReportPage() {
   async function handleSendEmail() {
     if (!session?.user?.email) {
       alert('Silakan login dengan akun Google terlebih dahulu sebelum mengirim email.');
+      return;
+    }
+    if (hasTokenError) {
+      signOut({ redirect: false });
+      alert('Sesi akses Gmail sudah berakhir. Silakan klik LOGIN GOOGLE kembali.');
       return;
     }
     if (!emailForm.to.trim() || !emailForm.subject.trim()) {
@@ -658,30 +682,30 @@ export default function TrainingReportPage() {
     setStatus({ msg: `Mengirim email laporan ke ${emailForm.to}...`, type: '' });
 
     try {
-      const extraAttachments: RawFileAttachment[] = [];
-      if (emailForm.attachExcel) extraAttachments.push(...rawExcelFiles);
-      if (emailForm.attachPpt && rawPptFile) extraAttachments.push(rawPptFile);
-
       const cleanNama = (computed.judul || 'Training').replace(/[^a-zA-Z0-9]+/g, '_');
       const fullCleanHtml = buildCleanReportHtml(reportRef.current, computed.judul);
+      const plainTextBody = `Yth. ${effectiveRecipient},\n\nBersama email ini kami sampaikan Laporan Giat Training "${computed.judul}" yang dilaksanakan pada ${computed.hariTanggal}.\n\nHormat kami,\n${senderProfileName}\nPT Shelter Indonesia`;
 
       const payload: SendEmailPayload & { trainingName: string; siteName: string } = {
         to: emailForm.to,
         cc: emailForm.cc,
         bcc: emailForm.bcc,
-        senderName: emailForm.senderName,
+        senderName: senderProfileName,
         replyTo: emailForm.replyTo,
         subject: emailForm.subject,
-        body: emailForm.body,
+        body: plainTextBody,
         emailHtmlBody: buildEmailInlineHtml(reportRef.current, photos),
-        inlinePhotos: photos.map((p, idx) => ({
-          cid: `foto_${idx}`,
-          base64: String(p.src || '').split(',')[1] || '',
-        })),
-        attachHtml: emailForm.attachHtml,
+        inlinePhotos: [
+          { cid: 'shelter_logo', base64: SHELTER_LOGO_BASE64 },
+          ...photos.map((p, idx) => ({
+            cid: `foto_${idx}`,
+            base64: String(p.src || '').split(',')[1] || '',
+          })),
+        ],
+        attachHtml: false,
         htmlFileName: `Laporan_Training_${cleanNama}.html`,
         htmlContent: fullCleanHtml,
-        extraAttachments,
+        extraAttachments: [],
         trainingName: computed.judul,
         siteName: computed.site,
       };
@@ -693,7 +717,14 @@ export default function TrainingReportPage() {
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Gagal mengirim email');
+      if (!res.ok) {
+        if (res.status === 401 || String(data.error || '').includes('401')) {
+          setEmailModalOpen(false);
+          await signOut({ redirect: false });
+          throw new Error('Sesi akses Gmail sudah kedaluwarsa. Anda telah otomatis keluar—silakan LOGIN GOOGLE kembali.');
+        }
+        throw new Error(data.error || 'Gagal mengirim email');
+      }
 
       setEmailModalOpen(false);
       setStatus({ msg: data.message, type: 'ok' });
@@ -713,29 +744,38 @@ export default function TrainingReportPage() {
   // 4. RENDER UI
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-800">
-      {/* HEADER & TOOLBAR (TIDAK IKUT TERCETAK) */}
-      <header className="sticky top-0 z-30 bg-[#001247] text-white shadow-md print:hidden">
-        <div className="mx-auto max-w-5xl px-4 py-3.5">
-          {/* Baris Atas: Judul + Akun / Login */}
+    <div className="min-h-screen bg-[#f1f4f8] text-[#1f2937]" style={{ fontFamily: 'Arial, Helvetica, sans-serif' }}>
+      {/* HEADER & TOOLBAR USER-FRIENDLY (TIDAK IKUT TERCETAK) */}
+      <header className="sticky top-0 z-30 bg-[#080b52] text-white shadow-md print:hidden">
+        <div className="mx-auto max-w-5xl px-4 py-3">
+          {/* Baris Atas: Brand + Profil Akun */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-base font-extrabold tracking-wide text-white">
-              GIAT TRAINING REPORT GENERATOR
-            </span>
+            <div className="flex items-center gap-3">
+              <img
+                src={`data:image/png;base64,${SHELTER_LOGO_BASE64}`}
+                alt="SHELTER"
+                className="h-5 w-auto"
+              />
+              <span className="hidden h-4 w-px bg-white/25 sm:inline-block" />
+              <span className="text-sm font-extrabold tracking-wide text-white">
+                Training Report Generator
+              </span>
+            </div>
 
             {sessionStatus === 'loading' ? (
-              <span className="rounded-lg bg-white/15 px-4 py-1.5 text-xs font-semibold text-blue-100">
+              <span className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-semibold text-blue-100">
                 Memeriksa sesi...
               </span>
             ) : isLoggedIn ? (
               <div className="flex items-center gap-2">
-                <span className="rounded-lg bg-white px-3.5 py-1.5 text-xs font-bold text-[#001247] shadow-sm">
-                  {session?.user?.email}
-                </span>
+                <div className="flex flex-col text-right leading-tight">
+                  <span className="text-xs font-bold text-white">{senderProfileName}</span>
+                  <span className="text-[11px] text-blue-200">{session?.user?.email}</span>
+                </div>
                 <button
                   type="button"
                   onClick={() => signOut()}
-                  className="rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:border-rose-600 hover:bg-rose-600"
+                  className="rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:border-rose-500 hover:bg-rose-600"
                   title="Keluar dari akun Google"
                 >
                   Logout
@@ -745,25 +785,26 @@ export default function TrainingReportPage() {
               <button
                 type="button"
                 onClick={() => signIn('google')}
-                className="rounded-lg bg-white px-5 py-2 text-xs font-extrabold tracking-wide text-[#001247] shadow-sm transition-colors hover:bg-blue-50"
+                className="rounded-lg bg-white px-5 py-2 text-xs font-extrabold tracking-wide text-[#080b52] shadow-sm transition-colors hover:bg-blue-50"
               >
                 LOGIN GOOGLE
               </button>
             )}
           </div>
 
-          {/* Baris Bawah: Tombol Aksi (HANYA TAMPIL SETELAH LOGIN) */}
+          {/* Baris Bawah: Toolbar Alur Kerja (HANYA TAMPIL SETELAH LOGIN) */}
           {isLoggedIn && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/15 pt-2.5">
+              {/* Grup 1: Input & Koreksi */}
               <button
                 type="button"
                 onClick={() => {
                   setUploadModalError(null);
                   setUploadModalOpen(true);
                 }}
-                className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-sky-500"
+                className="rounded-lg bg-[#2755b8] px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#3564c3]"
               >
-                Upload File
+                1. Upload File
               </button>
 
               <button
@@ -776,12 +817,11 @@ export default function TrainingReportPage() {
                   });
                   setMetaModalOpen(true);
                 }}
-                className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-sky-500"
+                className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-bold text-white transition-colors hover:bg-white/25"
               >
-                Edit Informasi
+                2. Edit Info
               </button>
 
-              {/* TOMBOL MODE EDIT LANGSUNG */}
               <button
                 type="button"
                 onClick={() => {
@@ -790,7 +830,7 @@ export default function TrainingReportPage() {
                     const next = !prev;
                     setStatus({
                       msg: next
-                        ? 'Mode Edit aktif. Silakan koreksi teks di kotak bertanda garis putus-putus, lalu klik "Selesai Edit".'
+                        ? 'Mode Edit aktif. Koreksi teks pada kotak bergaris putus-putus, lalu klik "✓ Selesai Edit".'
                         : 'Perubahan teks tersimpan. Laporan siap diunduh atau dikirim.',
                       type: next ? '' : 'ok',
                     });
@@ -800,20 +840,22 @@ export default function TrainingReportPage() {
                 className={`rounded-lg px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition-colors ${
                   isEditMode
                     ? 'bg-amber-500 ring-2 ring-amber-300 hover:bg-amber-400'
-                    : 'bg-indigo-600 hover:bg-indigo-500'
+                    : 'bg-white/15 hover:bg-white/25'
                 }`}
               >
-                {isEditMode ? '✓ Selesai Edit' : 'Mode Edit'}
+                {isEditMode ? '✓ Selesai Edit' : '✎ Mode Edit'}
               </button>
 
-              {/* Dropdown Unduh PDF / HTML */}
+              <span className="mx-0.5 hidden h-5 w-px bg-white/20 sm:inline-block" />
+
+              {/* Grup 2: Ekspor & Kirim */}
               <div className="relative">
                 <button
                   type="button"
                   disabled={isEditMode}
                   title={isEditMode ? 'Klik Selesai Edit terlebih dahulu' : ''}
                   onClick={() => setDownloadMenuOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-bold text-white transition-colors hover:bg-white/25 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   Unduh PDF/HTML
                   <span className="text-[10px]">▾</span>
@@ -821,21 +863,21 @@ export default function TrainingReportPage() {
                 {downloadMenuOpen && !isEditMode && (
                   <>
                     <div className="fixed inset-0 z-10" onClick={() => setDownloadMenuOpen(false)} />
-                    <div className="absolute left-0 z-20 mt-1.5 w-44 overflow-hidden rounded-lg border border-slate-200 bg-white py-1 text-xs text-slate-700 shadow-lg">
+                    <div className="absolute left-0 z-20 mt-1.5 w-48 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 text-xs text-slate-700 shadow-xl">
                       <button
                         type="button"
                         onClick={() => {
                           setDownloadMenuOpen(false);
                           window.print();
                         }}
-                        className="block w-full px-3.5 py-2 text-left font-semibold hover:bg-slate-100"
+                        className="block w-full px-3.5 py-2.5 text-left font-semibold hover:bg-slate-100"
                       >
                         Cetak / Simpan PDF
                       </button>
                       <button
                         type="button"
                         onClick={handleDownloadHtml}
-                        className="block w-full px-3.5 py-2 text-left font-semibold hover:bg-slate-100"
+                        className="block w-full px-3.5 py-2.5 text-left font-semibold hover:bg-slate-100"
                       >
                         Unduh File HTML (.html)
                       </button>
@@ -849,15 +891,15 @@ export default function TrainingReportPage() {
                 disabled={isEditMode}
                 title={isEditMode ? 'Klik Selesai Edit terlebih dahulu' : ''}
                 onClick={openEmailDialog}
-                className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
               >
-                Kirim Email
+                3. Kirim Email
               </button>
 
               <button
                 type="button"
                 onClick={() => setHistoryModalOpen(true)}
-                className="ml-auto rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-sky-500"
+                className="ml-auto rounded-lg border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs font-bold text-white transition-colors hover:bg-white/20"
               >
                 Riwayat
               </button>
@@ -865,613 +907,642 @@ export default function TrainingReportPage() {
           )}
         </div>
 
-        {/* STATUS BAR DETAIL PROSES */}
+        {/* STATUS BAR */}
         <div
           className={`border-t border-white/10 px-4 py-1.5 ${
-            isEditMode ? 'bg-amber-600 text-white' : 'bg-[#000b2b]'
+            isEditMode ? 'bg-amber-600 text-white' : 'bg-[#05083a]'
           }`}
         >
-          <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 text-[11px] font-medium">
-            <div className="flex items-center gap-2">
-              {!isLoggedIn ? (
-                <span className="text-amber-300">
-                  ● Silakan klik LOGIN GOOGLE di kanan atas untuk mulai menggunakan aplikasi.
-                </span>
-              ) : isEditMode ? (
-                <span className="font-semibold text-white">
-                  ✎ MODE EDIT AKTIF — Edit langsung teks pada kotak bergaris putus-putus. Klik "✓ Selesai Edit" sebelum mengunduh atau mengirim email.
-                </span>
-              ) : (
-                <>
-                  {isAnyProcessRunning ? (
-                    <span className="inline-block h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
-                  ) : (
-                    <span
-                      className={`inline-block h-2 w-2 shrink-0 rounded-full ${
-                        status.type === 'ok'
-                          ? 'bg-emerald-400'
-                          : status.type === 'err'
-                          ? 'bg-rose-400'
-                          : 'bg-sky-400'
-                      }`}
-                    />
-                  )}
+          <div className="mx-auto flex max-w-5xl items-center gap-2 text-[11px] font-medium">
+            {!isLoggedIn ? (
+              <span className={status.type === 'err' ? 'text-rose-300' : 'text-amber-300'}>
+                ●{' '}
+                {status.type === 'err'
+                  ? status.msg
+                  : 'Klik LOGIN GOOGLE di kanan atas untuk mulai menyusun dan mengirim laporan training.'}
+              </span>
+            ) : isEditMode ? (
+              <span className="font-semibold text-white">
+                ✎ MODE EDIT AKTIF — Klik kotak bergaris putus-putus untuk memperbaiki teks. Klik "✓ Selesai Edit" sebelum mengunduh atau mengirim email.
+              </span>
+            ) : (
+              <>
+                {isAnyProcessRunning ? (
+                  <span className="inline-block h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
+                ) : (
                   <span
-                    className={
+                    className={`inline-block h-2 w-2 shrink-0 rounded-full ${
                       status.type === 'ok'
-                        ? 'text-emerald-300'
+                        ? 'bg-emerald-400'
                         : status.type === 'err'
-                        ? 'text-rose-300'
-                        : 'text-slate-200'
-                    }
-                  >
-                    {status.msg}
-                  </span>
-                </>
-              )}
-            </div>
+                        ? 'bg-rose-400'
+                        : 'bg-sky-400'
+                    }`}
+                  />
+                )}
+                <span
+                  className={
+                    status.type === 'ok'
+                      ? 'text-emerald-300'
+                      : status.type === 'err'
+                      ? 'text-rose-300'
+                      : 'text-slate-200'
+                  }
+                >
+                  {status.msg}
+                </span>
+              </>
+            )}
           </div>
         </div>
       </header>
 
-      {/* CONTAINER LAPORAN UTAMA */}
-      <div className="wrapper p-4 md:p-8" ref={reportRef}>
-        <main className="container mx-auto max-w-4xl overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div className="topbar h-2 bg-gradient-to-r from-blue-900 via-blue-700 to-blue-500" />
-          <div className="inner p-6 md:p-10">
-            <p className="eyebrow text-xs font-bold uppercase tracking-widest text-blue-700">{computed.entitas}</p>
-            <h1 className="mt-1 text-2xl font-extrabold text-slate-900">
-              LAPORAN GIAT TRAINING
-              <br />
-              {computed.judul.toUpperCase()}
-            </h1>
-            <p className="site mt-1 text-sm font-semibold text-slate-500">{computed.site}</p>
+      {/* ========================================================================
+          CONTAINER LAPORAN UTAMA (TEMPLATE SHELTER)
+      ======================================================================== */}
+      <div className="wrapper px-3 py-6" ref={reportRef} style={{ background: '#f1f4f8' }}>
+        <div
+          className="v9-page mx-auto overflow-hidden bg-white text-left"
+          style={{ maxWidth: '860px', border: '1px solid #e2e8f0', borderRadius: '22px' }}
+        >
+          {/* STRIP GRADASI 12 BLOK ATAS */}
+          <table
+            cellPadding={0}
+            cellSpacing={0}
+            role="presentation"
+            width="100%"
+            style={{ borderCollapse: 'collapse', tableLayout: 'fixed' }}
+          >
+            <tbody>
+              <tr>
+                {TOP_STRIP_COLORS.map((hex) => (
+                  <td
+                    key={hex}
+                    height={5}
+                    style={{
+                      background: hex,
+                      width: '8.333%',
+                      height: '5px',
+                      fontSize: 0,
+                      lineHeight: '5px',
+                    }}
+                  >
+                     
+                  </td>
+                ))}
+              </tr>
+            </tbody>
+          </table>
 
-            {/* SAPAAN & PARAGRAF PEMBUKA */}
-            {isEditMode ? (
-              <div className="mt-5 space-y-2 rounded-lg border border-blue-200 bg-blue-50/30 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wide text-blue-700">
-                    Bagian Pembuka
-                  </span>
-                  {(customGreeting !== null || customIntro !== null) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCustomGreeting(null);
-                        setCustomIntro(null);
-                      }}
-                      className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-300"
-                    >
-                      Reset ke Default
-                    </button>
-                  )}
-                </div>
-                <input
-                  type="text"
-                  value={effectiveGreeting}
-                  onChange={(e) => setCustomGreeting(e.target.value)}
-                  className={`${EDIT_INPUT_CLS} text-sm font-bold`}
-                  placeholder="Yth. Bapak/Ibu Manajemen..."
-                />
-                <textarea
-                  rows={3}
-                  value={effectiveIntro}
-                  onChange={(e) => setCustomIntro(e.target.value)}
-                  className={`${EDIT_INPUT_CLS} text-sm leading-relaxed`}
-                  placeholder="Paragraf pengantar laporan..."
-                />
+          {/* KOP HEADER SHELTER */}
+          <div
+            className="v9-header"
+            style={{
+              background: '#080b52',
+              backgroundImage: 'linear-gradient(112deg, #080b52 0%, #122476 52%, #2755b8 100%)',
+              padding: '30px 34px',
+              color: '#ffffff',
+            }}
+          >
+            <div>
+              <img
+                src={`data:image/png;base64,${SHELTER_LOGO_BASE64}`}
+                alt="SHELTER"
+                data-shelter-logo="true"
+                width={205}
+                height={26}
+                style={{ display: 'block', width: '205px', maxWidth: '100%', height: 'auto', border: 0 }}
+              />
+              <div style={{ fontSize: '13.5px', color: '#cbd6f7', marginTop: '10px' }}>
+                Where Human and Technology Converge
               </div>
-            ) : (
-              <>
-                <p className="greeting mt-5 text-sm font-bold">{effectiveGreeting}</p>
-                {customIntro !== null ? (
-                  <p className="mt-2 whitespace-pre-line text-sm text-slate-700">{customIntro}</p>
-                ) : (
-                  <p className="mt-2 text-sm text-slate-700">
-                    Bersama laporan ini kami sampaikan dokumentasi pelaksanaan <b>{computed.judul}</b> pada tanggal{' '}
-                    <b>{computed.tanggalRingkas}</b>, beserta ringkasan materi, evaluasi pemahaman peserta, serta daftar hadir per sesi.
-                  </p>
-                )}
-              </>
-            )}
+            </div>
 
-            {/* METRICS */}
-            <table className="metrics -mx-2.5 mt-6 w-full border-separate border-spacing-2.5" role="presentation">
+            <div style={{ borderTop: '2px solid #4b69bc', margin: '22px 0 20px' }} />
+
+            <table cellPadding={0} cellSpacing={0} className="v9-header-info" role="presentation" width="100%">
               <tbody>
                 <tr>
-                  <td className="metric blue w-1/3 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="label text-[11px] font-bold uppercase text-slate-500">Peserta Evaluasi</div>
-                    <span className="num text-2xl font-extrabold text-blue-700">{computed.totalEval || '-'}</span>{' '}
-                    <span className="unit text-xs font-semibold text-slate-500">orang</span>
+                  <td style={{ verticalAlign: 'middle', paddingRight: '16px' }}>
+                    <div
+                      style={{
+                        color: '#b7c6f6',
+                        letterSpacing: '1.5px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                      }}
+                    >
+                      LAPORAN GIAT TRAINING
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '25px',
+                        lineHeight: '31px',
+                        color: '#ffffff',
+                        fontWeight: 800,
+                        marginTop: '6px',
+                      }}
+                    >
+                      {computed.judul.toUpperCase()}
+                    </div>
+                    <div style={{ fontSize: '14px', color: '#cbd6f7', marginTop: '6px', fontWeight: 600 }}>
+                      {computed.site}
+                    </div>
                   </td>
-                  <td className="metric green w-1/3 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="label text-[11px] font-bold uppercase text-slate-500">Rata-rata Post-Test</div>
-                    <span className="num text-2xl font-extrabold text-emerald-600">{fmtNum(computed.avgPost)}</span>{' '}
-                    <span className="unit text-xs font-semibold text-slate-500">/ 100</span>
-                  </td>
-                  <td className="metric orange w-1/3 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="label text-[11px] font-bold uppercase text-slate-500">Kenaikan Pre ke Post-Test</div>
-                    <span className="num text-2xl font-extrabold text-amber-600">
-                      {computed.delta !== null ? `${computed.delta >= 0 ? '+' : ''}${fmtNum(computed.delta)}` : '-'}
-                    </span>{' '}
-                    <span className="unit text-xs font-semibold text-slate-500">poin</span>
+                  <td style={{ textAlign: 'right', verticalAlign: 'middle', whiteSpace: 'nowrap' }}>
+                    <div
+                      style={{
+                        display: 'inline-block',
+                        border: '1px solid #5673c0',
+                        borderRadius: '14px',
+                        padding: '12px 16px',
+                        background: '#162b86',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <div style={{ color: '#bfc9f3', fontSize: '11px', letterSpacing: '1px', fontWeight: 700 }}>
+                        TANGGAL PELAKSANAAN
+                      </div>
+                      <div
+                        style={{
+                          color: '#ffffff',
+                          fontSize: '18px',
+                          lineHeight: '24px',
+                          fontWeight: 800,
+                          marginTop: '4px',
+                        }}
+                      >
+                        {computed.tanggalRingkas}
+                      </div>
+                    </div>
                   </td>
                 </tr>
               </tbody>
             </table>
+          </div>
 
-            {/* 1. INFORMASI PELAKSANAAN */}
-            <h2 className="mb-3 mt-7 border-b-2 border-slate-200 pb-1.5 text-base font-bold text-blue-900">
-              1. Informasi Pelaksanaan
-            </h2>
-            <table className="info w-full border-collapse text-sm">
-              <tbody>
-                {[
-                  ['Perusahaan / Site', computed.site],
-                  ['Entitas Pengelola', computed.entitas],
-                  ['Hari & Tanggal', computed.hariTanggal],
-                  ['Nama Training', computed.judul],
-                  ['Target Peserta', meta.targetPeserta || '-'],
-                  ['Metode', meta.metode || 'Offline'],
-                  ['Jumlah Sesi', computed.sesiKeys.length ? `${computed.sesiKeys.length} sesi` : '-'],
-                  ['Pelaksanaan Sesi', meta.waktuSesi || computed.tanggalRingkas],
-                  [
-                    'Evaluasi',
-                    testRows.length
-                      ? `Pre-test dan post-test, masing-masing ${computed.jumlahSoal} soal`
-                      : computed.postScores.length
-                      ? 'Post-test'
-                      : '-',
-                  ],
-                  ['Pemateri', meta.pemateri || '-'],
-                ].map(([label, val]) => (
-                  <tr key={label}>
-                    <th className="w-1/3 border border-slate-200 bg-slate-50 px-3 py-2 text-left font-semibold text-slate-700">
-                      {label}
-                    </th>
-                    <td className="border border-slate-200 px-3 py-2 text-slate-800">{val}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-
-            {/* 2. TUJUAN & FOKUS TRAINING */}
-            <h2 className="mb-3 mt-7 border-b-2 border-slate-200 pb-1.5 text-base font-bold text-blue-900">
-              2. Tujuan & Fokus Training
-            </h2>
-
-            {isEditMode ? (
-              <div className="mb-4 space-y-3">
-                <div className="summary-strip rounded-md border-l-4 border-blue-700 bg-blue-50/70 px-3 py-2.5">
-                  <div className="mb-1 flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-blue-800">Ringkasan Fokus</span>
-                    {customSummary !== null && (
-                      <button
-                        type="button"
-                        onClick={() => setCustomSummary(null)}
-                        className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                  <textarea
-                    rows={3}
-                    value={effectiveSummary}
-                    onChange={(e) => setCustomSummary(e.target.value)}
-                    className={`${EDIT_INPUT_CLS} text-sm`}
+          {/* KONTEN LAPORAN BERSEGMEN CARD */}
+          <div className="v9-content" style={{ padding: '22px 24px 28px', background: '#ffffff' }}>
+            {/* CARD PEMBUKA (Yth. TERKUNCI + PENERIMA SINKRON 2 ARAH + PENGANTAR OTOMATIS NON-EDITABLE) */}
+            <div
+              className="v9-card-soft"
+              style={{
+                background: '#f8faff',
+                border: '1px solid #dfe8f6',
+                borderRadius: '14px',
+                padding: '18px 22px',
+              }}
+            >
+              {isEditMode ? (
+                <div className="mb-2.5 flex flex-wrap items-center gap-2">
+                  <span style={{ fontSize: '17px', fontWeight: 800, color: '#122476' }}>Yth.</span>
+                  <input
+                    type="text"
+                    value={effectiveRecipient}
+                    onChange={(e) => setCustomRecipient(e.target.value)}
+                    placeholder="Nama / Jabatan Penerima (misal: Manajemen Site)"
+                    className={`${EDIT_INPUT_CLS} max-w-md flex-1 text-base font-bold text-[#122476]`}
                   />
-                </div>
-
-                {/* Edit Poin Tujuan */}
-                <div className="rounded-md border border-slate-200 bg-slate-50/60 p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-700">Poin Tujuan Training</span>
+                  <span style={{ fontSize: '17px', fontWeight: 800, color: '#122476' }}>,</span>
+                  {customRecipient !== null && (
                     <button
                       type="button"
-                      onClick={addGoal}
-                      className="rounded bg-blue-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-blue-500"
+                      onClick={() => setCustomRecipient(null)}
+                      className="rounded bg-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-300"
                     >
-                      + Tambah Tujuan
+                      Reset
                     </button>
-                  </div>
-                  <div className="space-y-1.5">
-                    {effectiveGoals.map((g, i) => (
-                      <div key={i} className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={g}
-                          onChange={(e) => updateGoalAt(i, e.target.value)}
-                          className={`${EDIT_INPUT_CLS} text-xs`}
-                        />
+                  )}
+                </div>
+              ) : (
+                <div style={{ fontSize: '17px', fontWeight: 800, color: '#122476', marginBottom: '8px' }}>
+                  Yth. {effectiveRecipient},
+                </div>
+              )}
+
+              <div style={{ fontSize: '14.5px', lineHeight: '22px', color: '#475569', textAlign: 'justify' }}>
+                Bersama email ini kami sampaikan Laporan Giat Training{' '}
+                <strong style={{ color: '#132879' }}>"{computed.judul}"</strong> yang dilaksanakan pada{' '}
+                <strong style={{ color: '#132879' }}>{computed.hariTanggal}</strong>.
+              </div>
+            </div>
+
+            {/* CARD OVERVIEW METRIK EVALUASI */}
+            <div
+              className="v9-overview"
+              style={{
+                background: '#f3f7ff',
+                border: '1px solid #d7e3f6',
+                borderRadius: '14px',
+                padding: '14px',
+                marginTop: '14px',
+              }}
+            >
+              <div
+                className="v9-overview-title"
+                style={{
+                  fontSize: '17px',
+                  fontWeight: 800,
+                  color: '#132879',
+                  borderBottom: '1px solid #e3e8f0',
+                  padding: '0 0 9px',
+                  marginBottom: '11px',
+                }}
+              >
+                Overview Evaluasi
+              </div>
+              <table
+                cellPadding={0}
+                cellSpacing={0}
+                role="presentation"
+                width="100%"
+                style={{ tableLayout: 'fixed', borderCollapse: 'collapse' }}
+              >
+                <tbody>
+                  <tr>
+                    <td style={{ padding: '0 5px 0 0', verticalAlign: 'top' }} width="33.33%">
+                      <div
+                        style={{
+                          border: '1px solid #dce6f5',
+                          background: '#ffffff',
+                          borderRadius: '12px',
+                          padding: '14px 10px',
+                          textAlign: 'center',
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: '4px',
+                            width: '35px',
+                            background: '#3157b5',
+                            fontSize: 0,
+                            margin: '0 auto 10px',
+                            borderRadius: '6px',
+                          }}
+                        >
+                           
+                        </div>
+                        <div
+                          style={{
+                            fontSize: '11.5px',
+                            letterSpacing: '0.4px',
+                            fontWeight: 800,
+                            color: '#64748b',
+                            textTransform: 'uppercase',
+                          }}
+                        >
+                          Peserta Evaluasi
+                        </div>
+                        <div style={{ fontSize: '26px', fontWeight: 800, color: '#132879', marginTop: '6px' }}>
+                          {computed.totalEval || '-'}
+                        </div>
+                        <div style={{ fontSize: '12px', color: '#65748c', marginTop: '2px' }}>orang</div>
+                      </div>
+                    </td>
+                    <td style={{ padding: '0 5px', verticalAlign: 'top' }} width="33.33%">
+                      <div
+                        style={{
+                          border: '1px solid #dce6f5',
+                          background: '#ffffff',
+                          borderRadius: '12px',
+                          padding: '14px 10px',
+                          textAlign: 'center',
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: '4px',
+                            width: '35px',
+                            background: '#087b4b',
+                            fontSize: 0,
+                            margin: '0 auto 10px',
+                            borderRadius: '6px',
+                          }}
+                        >
+                           
+                        </div>
+                        <div
+                          style={{
+                            fontSize: '11.5px',
+                            letterSpacing: '0.4px',
+                            fontWeight: 800,
+                            color: '#64748b',
+                            textTransform: 'uppercase',
+                          }}
+                        >
+                          Rata-rata Post-Test
+                        </div>
+                        <div style={{ fontSize: '26px', fontWeight: 800, color: '#087b4b', marginTop: '6px' }}>
+                          {fmtNum(computed.avgPost)}
+                        </div>
+                        <div style={{ fontSize: '12px', color: '#65748c', marginTop: '2px' }}>dari 100</div>
+                      </div>
+                    </td>
+                    <td style={{ padding: '0 0 0 5px', verticalAlign: 'top' }} width="33.33%">
+                      <div
+                        style={{
+                          border: '1px solid #dce6f5',
+                          background: '#ffffff',
+                          borderRadius: '12px',
+                          padding: '14px 10px',
+                          textAlign: 'center',
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: '4px',
+                            width: '35px',
+                            background: '#d97706',
+                            fontSize: 0,
+                            margin: '0 auto 10px',
+                            borderRadius: '6px',
+                          }}
+                        >
+                           
+                        </div>
+                        <div
+                          style={{
+                            fontSize: '11.5px',
+                            letterSpacing: '0.4px',
+                            fontWeight: 800,
+                            color: '#64748b',
+                            textTransform: 'uppercase',
+                          }}
+                        >
+                          Kenaikan Pre → Post
+                        </div>
+                        <div style={{ fontSize: '26px', fontWeight: 800, color: '#d97706', marginTop: '6px' }}>
+                          {computed.delta !== null ? `${computed.delta >= 0 ? '+' : ''}${fmtNum(computed.delta)}` : '-'}
+                        </div>
+                        <div style={{ fontSize: '12px', color: '#65748c', marginTop: '2px' }}>poin</div>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            {/* SEGMEN 1. INFORMASI PELAKSANAAN */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', marginBottom: '12px' }}>
+                1. Informasi Pelaksanaan
+              </div>
+              <table className="v9-keyrows" cellPadding={0} cellSpacing={0} role="presentation" width="100%">
+                <tbody>
+                  {[
+                    ['Perusahaan / Site', computed.site],
+                    ['Entitas Pengelola', computed.entitas],
+                    ['Hari & Tanggal', computed.hariTanggal],
+                    ['Nama Training', computed.judul],
+                    ['Target Peserta', meta.targetPeserta || '-'],
+                    ['Metode', meta.metode || 'Offline'],
+                    ['Jumlah Sesi', computed.sesiKeys.length ? `${computed.sesiKeys.length} sesi` : '-'],
+                    ['Pelaksanaan Sesi', meta.waktuSesi || computed.tanggalRingkas],
+                    [
+                      'Evaluasi',
+                      testRows.length
+                        ? `Pre-test dan post-test, masing-masing ${computed.jumlahSoal} soal`
+                        : computed.postScores.length
+                        ? 'Post-test'
+                        : '-',
+                    ],
+                    ['Pemateri', meta.pemateri || '-'],
+                  ].map(([label, val], idx) => (
+                    <tr key={label}>
+                      <th
+                        style={{
+                          borderTop: idx === 0 ? 0 : '1px solid #e7ebf2',
+                          padding: '8px 8px 8px 0',
+                          color: '#67768f',
+                          fontSize: '14px',
+                          fontWeight: 600,
+                          textAlign: 'left',
+                          verticalAlign: 'top',
+                          width: '35%',
+                        }}
+                      >
+                        {label}
+                      </th>
+                      <td
+                        style={{
+                          borderTop: idx === 0 ? 0 : '1px solid #e7ebf2',
+                          padding: '8px 0',
+                          color: '#25344d',
+                          fontSize: '14px',
+                          fontWeight: 700,
+                          textAlign: 'left',
+                          verticalAlign: 'top',
+                        }}
+                      >
+                        {val}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* SEGMEN 2. TUJUAN & FOKUS TRAINING */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', marginBottom: '12px' }}>
+                2. Tujuan & Fokus Training
+              </div>
+
+              {isEditMode ? (
+                <div className="space-y-3">
+                  <div className="summary-strip">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-[#132879]">Ringkasan Fokus</span>
+                      {customSummary !== null && (
                         <button
                           type="button"
-                          onClick={() => removeGoalAt(i)}
-                          className="rounded bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700 hover:bg-rose-200"
-                          title="Hapus poin"
+                          onClick={() => setCustomSummary(null)}
+                          className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
                         >
-                          ✕
+                          Reset
                         </button>
-                      </div>
-                    ))}
+                      )}
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={effectiveSummary}
+                      onChange={(e) => setCustomSummary(e.target.value)}
+                      className={`${EDIT_INPUT_CLS} text-sm`}
+                    />
                   </div>
-                </div>
 
-                {/* Edit Tabel Submateri */}
-                <div className="rounded-md border border-slate-200 bg-slate-50/60 p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-700">Tabel Submateri</span>
-                    <button
-                      type="button"
-                      onClick={addSubmateri}
-                      className="rounded bg-blue-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-blue-500"
-                    >
-                      + Tambah Submateri
-                    </button>
-                  </div>
-                  <div className="space-y-2.5">
-                    {effectiveSubmateri.map((m, i) => (
-                      <div key={i} className="rounded border border-slate-200 bg-white p-2.5 text-xs">
-                        <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                  {/* Edit Poin Tujuan */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#132879]">Poin Tujuan Training</span>
+                      <button
+                        type="button"
+                        onClick={addGoal}
+                        className="rounded-md bg-[#2755b8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1b368f]"
+                      >
+                        + Tambah Tujuan
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {effectiveGoals.map((g, i) => (
+                        <div key={i} className="flex items-center gap-1.5">
                           <input
                             type="text"
-                            value={m.topik}
-                            onChange={(e) => updateSubmateriAt(i, { topik: e.target.value })}
-                            placeholder="Nama Topik / Submateri"
-                            className={`${EDIT_INPUT_CLS} flex-1 font-semibold text-blue-900`}
+                            value={g}
+                            onChange={(e) => updateGoalAt(i, e.target.value)}
+                            className={`${EDIT_INPUT_CLS} text-xs`}
                           />
-                          <select
-                            value={m.format}
-                            onChange={(e) => {
-                              const nextFmt = e.target.value === 'poin' ? 'poin' : 'paragraf';
-                              updateSubmateriAt(i, {
-                                format: nextFmt,
-                                uraianPoin:
-                                  nextFmt === 'poin' && m.uraianPoin.length === 0 && m.uraianParagraf
-                                    ? [m.uraianParagraf]
-                                    : m.uraianPoin,
-                                uraianParagraf:
-                                  nextFmt === 'paragraf' && !m.uraianParagraf && m.uraianPoin.length > 0
-                                    ? m.uraianPoin.join(' ')
-                                    : m.uraianParagraf,
-                              });
-                            }}
-                            className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold"
-                          >
-                            <option value="poin">Format Poin (1 baris = 1 poin)</option>
-                            <option value="paragraf">Format Paragraf</option>
-                          </select>
                           <button
                             type="button"
-                            onClick={() => removeSubmateriAt(i)}
-                            className="rounded bg-rose-100 px-2 py-1 font-bold text-rose-700 hover:bg-rose-200"
+                            onClick={() => removeGoalAt(i)}
+                            className="rounded bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700 hover:bg-rose-200"
+                            title="Hapus poin"
                           >
                             ✕
                           </button>
                         </div>
-                        {m.format === 'poin' ? (
-                          <textarea
-                            rows={Math.max(2, m.uraianPoin.length)}
-                            value={m.uraianPoin.join('\n')}
-                            onChange={(e) =>
-                              updateSubmateriAt(i, { uraianPoin: e.target.value.split('\n') })
-                            }
-                            placeholder="Tulis tiap poin di baris baru..."
-                            className={`${EDIT_INPUT_CLS} text-xs`}
-                          />
-                        ) : (
-                          <textarea
-                            rows={2}
-                            value={m.uraianParagraf}
-                            onChange={(e) => updateSubmateriAt(i, { uraianParagraf: e.target.value })}
-                            placeholder="Uraian paragraf submateri..."
-                            className={`${EDIT_INPUT_CLS} text-xs`}
-                          />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <>
-                <div className="summary-strip mb-3 whitespace-pre-line rounded-md border-l-4 border-blue-700 bg-blue-50/70 px-4 py-3 text-sm text-slate-800">
-                  {effectiveSummary}
-                </div>
-
-                {effectiveGoals.filter((g) => g.trim()).length > 0 && (
-                  <ul className="goals mb-4 list-disc space-y-1 pl-5 text-sm text-slate-700">
-                    {effectiveGoals
-                      .filter((g) => g.trim())
-                      .map((t, i) => (
-                        <li key={i}>{t}</li>
                       ))}
-                  </ul>
-                )}
-
-                {effectiveSubmateri.length > 0 && (
-                  <table className="material w-full border-collapse text-sm">
-                    <tbody>
-                      {effectiveSubmateri.map((m, i) => {
-                        const cleanPoin = m.uraianPoin.filter((p) => p.trim());
-                        return (
-                          <tr key={i}>
-                            <th className="w-1/3 border border-slate-200 bg-slate-50 px-3 py-2 text-left font-semibold text-blue-900">
-                              {m.topik}
-                            </th>
-                            <td className="border border-slate-200 px-3 py-2 text-slate-700">
-                              {m.format === 'poin' && cleanPoin.length > 0 ? (
-                                <ul className="list-disc space-y-0.5 pl-5">
-                                  {cleanPoin.map((p, pi) => (
-                                    <li key={pi}>{p}</li>
-                                  ))}
-                                </ul>
-                              ) : (
-                                <span className="whitespace-pre-line">{m.uraianParagraf || '-'}</span>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </>
-            )}
-
-            {/* 3. HASIL EVALUASI */}
-            <h2 className="mb-3 mt-7 border-b-2 border-slate-200 pb-1.5 text-base font-bold text-blue-900">
-              3. Hasil Evaluasi Training
-            </h2>
-            <table className="info mb-4 w-full border-collapse text-sm">
-              <thead>
-                <tr>
-                  <th className="border border-slate-200 bg-slate-50 px-3 py-2 text-left">Indikator</th>
-                  <th className="w-1/4 border border-slate-200 bg-slate-50 px-3 py-2 text-left">Sebelum</th>
-                  <th className="w-1/4 border border-slate-200 bg-slate-50 px-3 py-2 text-left">Sesudah</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td className="border border-slate-200 px-3 py-2">Rata-rata nilai</td>
-                  <td className="border border-slate-200 px-3 py-2">{fmtNum(computed.avgPre)}</td>
-                  <td className="border border-slate-200 px-3 py-2 font-bold">{fmtNum(computed.avgPost)}</td>
-                </tr>
-              </tbody>
-            </table>
-
-            <div className="chartwrap mb-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-              <div className="chart-title mb-2 text-xs font-bold text-blue-900">Perbandingan Rata-rata Nilai per Tanggal</div>
-              {Object.keys(computed.byDateScore).length === 0 ? (
-                <div className="text-xs text-slate-500">Belum ada data evaluasi pre-test/post-test.</div>
-              ) : (
-                Object.keys(computed.byDateScore)
-                  .sort()
-                  .map((dk) => {
-                    const g = computed.byDateScore[dk];
-                    const lbl = fmtDateShort(dk);
-                    const avgP = g.pre.length ? g.pre.reduce((a, b) => a + b, 0) / g.pre.length : null;
-                    const avgPo = g.post.length ? g.post.reduce((a, b) => a + b, 0) / g.post.length : null;
-                    return (
-                      <div key={dk} className="mb-2 space-y-1.5">
-                        {avgP !== null && (
-                          <div className="barline flex items-center gap-2 text-xs">
-                            <span className="w-24 font-semibold text-slate-600">{lbl} · Pre</span>
-                            <div className="bar-track h-3 flex-1 overflow-hidden rounded-full bg-slate-200">
-                              <span className="bar-fill pre block h-full rounded-full bg-slate-400" style={{ width: `${avgP.toFixed(1)}%` }} />
-                            </div>
-                            <strong className="w-10 text-right">{fmtNum(avgP)}</strong>
-                          </div>
-                        )}
-                        {avgPo !== null && (
-                          <div className="barline flex items-center gap-2 text-xs">
-                            <span className="w-24 font-semibold text-slate-600">{lbl} · Post</span>
-                            <div className="bar-track h-3 flex-1 overflow-hidden rounded-full bg-slate-200">
-                              <span className="bar-fill alt block h-full rounded-full bg-blue-600" style={{ width: `${avgPo.toFixed(1)}%` }} />
-                            </div>
-                            <strong className="w-10 text-right">{fmtNum(avgPo)}</strong>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-              )}
-              <div className="legend mt-2 text-[11px] text-slate-500">Skala nilai 0–100. Per tanggal menggabungkan sesi pada tanggal tersebut.</div>
-            </div>
-
-            <table className="kpi-small -mx-2 w-full border-separate border-spacing-2" role="presentation">
-              <tbody>
-                <tr>
-                  <td className="w-1/3 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-center text-xs text-slate-500">
-                    <b className="block text-base text-slate-900">{computed.preScores.length ? `${computed.naik} orang` : '-'}</b>
-                    Nilai meningkat
-                  </td>
-                  <td className="w-1/3 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-center text-xs text-slate-500">
-                    <b className="block text-base text-slate-900">{computed.preScores.length ? `${computed.tetap} orang` : '-'}</b>
-                    Nilai tetap
-                  </td>
-                  <td className="w-1/3 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-center text-xs text-slate-500">
-                    <b className="block text-base text-slate-900">{computed.preScores.length ? `${computed.turun} orang` : '-'}</b>
-                    Nilai menurun
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-
-            {/* 4. ANALISIS & TINDAK LANJUT */}
-            <div className="mb-3 mt-7 flex items-center justify-between border-b-2 border-slate-200 pb-1.5">
-              <h2 className="text-base font-bold text-blue-900">4. Analisis & Tindak Lanjut</h2>
-              {isEditMode && (
-                <button
-                  type="button"
-                  onClick={addAnalisis}
-                  className="rounded bg-blue-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-blue-500"
-                >
-                  + Tambah Analisis
-                </button>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              {isEditMode ? (
-                effectiveAnalisis.length === 0 ? (
-                  <div className="rounded-md border border-dashed border-slate-300 p-3 text-xs text-slate-500">
-                    Belum ada poin analisis. Klik "+ Tambah Analisis" di kanan atas.
-                  </div>
-                ) : (
-                  effectiveAnalisis.map((a, i) => (
-                    <div
-                      key={i}
-                      className="space-y-1.5 rounded-md border border-slate-200 border-l-4 border-l-blue-900 bg-slate-50 p-3 text-sm"
-                    >
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={a.judul}
-                          onChange={(e) => updateAnalisisAt(i, { judul: e.target.value })}
-                          placeholder="Judul poin analisis..."
-                          className={`${EDIT_INPUT_CLS} text-xs font-bold`}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => removeAnalisisAt(i)}
-                          className="rounded bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700 hover:bg-rose-200"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                      <textarea
-                        rows={2}
-                        value={a.isi}
-                        onChange={(e) => updateAnalisisAt(i, { isi: e.target.value })}
-                        placeholder="Isi analisis / tindak lanjut..."
-                        className={`${EDIT_INPUT_CLS} text-xs`}
-                      />
                     </div>
-                  ))
-                )
-              ) : effectiveAnalisis.length > 0 ? (
-                effectiveAnalisis.map((a, i) => (
-                  <div key={i} className="insight rounded-md border border-slate-200 border-l-4 border-l-blue-900 bg-slate-50 p-3 text-sm">
-                    <strong>{a.judul}</strong> {a.isi}
                   </div>
-                ))
-              ) : (
-                <div className="insight rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-500">
-                  Belum ada data evaluasi untuk dianalisis.
-                </div>
-              )}
-            </div>
 
-            {/* 5. DOKUMENTASI TRAINING */}
-            <h2 className="mb-3 mt-7 border-b-2 border-slate-200 pb-1.5 text-base font-bold text-blue-900">
-              5. Dokumentasi Training
-            </h2>
-            <div className="mb-3 text-xs text-slate-500">
-              <strong className="text-slate-800">{photos.length} Foto Dokumentasi Kegiatan</strong> · {computed.tanggalRingkas}
-            </div>
-            <div id="photoGrid" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {photos.length === 0 ? (
-                <div className="col-span-full rounded-md border border-dashed border-slate-300 p-4 text-center text-xs text-slate-500">
-                  Belum ada foto dokumentasi terlampir.
+                  {/* Edit Tabel Submateri */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#132879]">Tabel Submateri</span>
+                      <button
+                        type="button"
+                        onClick={addSubmateri}
+                        className="rounded-md bg-[#2755b8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1b368f]"
+                      >
+                        + Tambah Submateri
+                      </button>
+                    </div>
+                    <div className="space-y-2.5">
+                      {effectiveSubmateri.map((m, i) => (
+                        <div key={i} className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs">
+                          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={m.topik}
+                              onChange={(e) => updateSubmateriAt(i, { topik: e.target.value })}
+                              placeholder="Nama Topik / Submateri"
+                              className={`${EDIT_INPUT_CLS} flex-1 font-bold text-[#132879]`}
+                            />
+                            <select
+                              value={m.format}
+                              onChange={(e) => {
+                                const nextFmt = e.target.value === 'poin' ? 'poin' : 'paragraf';
+                                updateSubmateriAt(i, {
+                                  format: nextFmt,
+                                  uraianPoin:
+                                    nextFmt === 'poin' && m.uraianPoin.length === 0 && m.uraianParagraf
+                                      ? [m.uraianParagraf]
+                                      : m.uraianPoin,
+                                  uraianParagraf:
+                                    nextFmt === 'paragraf' && !m.uraianParagraf && m.uraianPoin.length > 0
+                                      ? m.uraianPoin.join(' ')
+                                      : m.uraianParagraf,
+                                });
+                              }}
+                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold"
+                            >
+                              <option value="poin">Format Poin (1 baris = 1 poin)</option>
+                              <option value="paragraf">Format Paragraf</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => removeSubmateriAt(i)}
+                              className="rounded bg-rose-100 px-2 py-1 font-bold text-rose-700 hover:bg-rose-200"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                          {m.format === 'poin' ? (
+                            <textarea
+                              rows={Math.max(2, m.uraianPoin.length)}
+                              value={m.uraianPoin.join('\n')}
+                              onChange={(e) => updateSubmateriAt(i, { uraianPoin: e.target.value.split('\n') })}
+                              placeholder="Tulis tiap poin di baris baru..."
+                              className={`${EDIT_INPUT_CLS} text-xs`}
+                            />
+                          ) : (
+                            <textarea
+                              rows={2}
+                              value={m.uraianParagraf}
+                              onChange={(e) => updateSubmateriAt(i, { uraianParagraf: e.target.value })}
+                              placeholder="Uraian paragraf submateri..."
+                              className={`${EDIT_INPUT_CLS} text-xs`}
+                            />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               ) : (
-                photos.map((photo, idx) => (
-                  <div key={idx} className="rounded-lg border border-slate-200 bg-white p-2">
-                    <img src={photo.src} alt={photo.caption} className="mb-2 h-48 w-full rounded object-cover" />
-                    <div className="text-xs font-bold text-slate-800">{photo.caption}</div>
-                    {isLoggedIn && (
-                      <div className="no-export mt-2 flex gap-1.5 print:hidden">
-                        <input
-                          type="text"
-                          value={photo.caption}
-                          onChange={(e) =>
-                            setPhotos((prev) => prev.map((p, i) => (i === idx ? { ...p, caption: e.target.value } : p)))
-                          }
-                          className="flex-1 rounded border border-slate-300 px-2 py-1 text-xs"
-                          placeholder="Edit caption..."
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
-                          className="rounded bg-rose-100 px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-200"
-                        >
-                          Hapus
-                        </button>
-                      </div>
-                    )}
+                <>
+                  <div
+                    className="summary-strip mb-3 whitespace-pre-line"
+                    style={{
+                      background: '#f8faff',
+                      border: '1px solid #dfe8f6',
+                      borderLeft: '4px solid #3157b5',
+                      padding: '12px 16px',
+                      borderRadius: '10px',
+                      fontSize: '14px',
+                      color: '#334155',
+                    }}
+                  >
+                    {effectiveSummary}
                   </div>
-                ))
-              )}
-            </div>
 
-            {/* 6. DAFTAR HADIR */}
-            <h2 className="mb-3 mt-7 border-b-2 border-slate-200 pb-1.5 text-base font-bold text-blue-900">
-              6. Daftar Hadir Training
-            </h2>
-            {computed.sesiKeys.length === 0 ? (
-              <div className="text-xs text-slate-500">Belum ada data daftar hadir. Unggah file Excel absensi melalui tombol Upload File.</div>
-            ) : (
-              computed.sesiKeys.map((dk, idx) => {
-                const list = computed.sesiMap[dk];
-                const half = Math.ceil(list.length / 2);
-                const tglLbl = dk !== 'Tanpa Tanggal' ? fmtDateMed(dk) : '';
-                return (
-                  <div key={dk} className="mb-4">
-                    <div className="session-heading mb-1.5 flex items-center justify-between">
-                      <h3 className="text-sm font-bold text-blue-900">
-                        Sesi {idx + 1} <span className="font-normal text-slate-500">{tglLbl}</span>
-                      </h3>
-                      <span className="session-count rounded-full bg-sky-100 px-2.5 py-0.5 text-xs font-bold text-sky-800">
-                        {list.length} entri
-                      </span>
-                    </div>
-                    <table className="attendance w-full border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-blue-900 text-white">
-                          <th className="no w-[7%] border border-slate-300 px-2 py-1.5 text-center">No.</th>
-                          <th className="w-[43%] border border-slate-300 px-2 py-1.5 text-left">Nama Peserta</th>
-                          <th className="no w-[7%] border border-slate-300 px-2 py-1.5 text-center">No.</th>
-                          <th className="w-[43%] border border-slate-300 px-2 py-1.5 text-left">Nama Peserta</th>
-                        </tr>
-                      </thead>
+                  {effectiveGoals.filter((g) => g.trim()).length > 0 && (
+                    <ul className="goals mb-4 list-disc space-y-1 pl-5 text-sm text-slate-700">
+                      {effectiveGoals
+                        .filter((g) => g.trim())
+                        .map((t, i) => (
+                          <li key={i}>{t}</li>
+                        ))}
+                    </ul>
+                  )}
+
+                  {effectiveSubmateri.length > 0 && (
+                    <table className="material w-full border-collapse text-sm">
                       <tbody>
-                        {Array.from({ length: half }).map((_, i) => {
-                          const rIdx = i + half;
-                          const hasR = rIdx < list.length;
-                          const leftName = getAttendanceName(dk, i, list[i]);
-                          const rightName = hasR ? getAttendanceName(dk, rIdx, list[rIdx]) : '';
+                        {effectiveSubmateri.map((m, i) => {
+                          const cleanPoin = m.uraianPoin.filter((p) => p.trim());
                           return (
                             <tr key={i}>
-                              <td className="no border border-slate-200 px-2 py-1 text-center">{i + 1}</td>
-                              <td className="border border-slate-200 px-2 py-1">
-                                {isEditMode ? (
-                                  <input
-                                    type="text"
-                                    value={leftName}
-                                    onChange={(e) => setAttendanceName(dk, i, e.target.value)}
-                                    className={`${EDIT_INPUT_CLS} py-0.5 text-xs`}
-                                  />
+                              <th className="w-[30%] border border-[#e1e7f0] bg-[#f8faff] px-3 py-2 text-left font-bold text-[#132879]">
+                                {m.topik}
+                              </th>
+                              <td className="border border-[#e1e7f0] px-3 py-2 text-slate-700">
+                                {m.format === 'poin' && cleanPoin.length > 0 ? (
+                                  <ul className="list-disc space-y-0.5 pl-5">
+                                    {cleanPoin.map((p, pi) => (
+                                      <li key={pi}>{p}</li>
+                                    ))}
+                                  </ul>
                                 ) : (
-                                  leftName
-                                )}
-                              </td>
-                              <td className="no border border-slate-200 px-2 py-1 text-center">{hasR ? rIdx + 1 : ''}</td>
-                              <td className="border border-slate-200 px-2 py-1">
-                                {hasR ? (
-                                  isEditMode ? (
-                                    <input
-                                      type="text"
-                                      value={rightName}
-                                      onChange={(e) => setAttendanceName(dk, rIdx, e.target.value)}
-                                      className={`${EDIT_INPUT_CLS} py-0.5 text-xs`}
-                                    />
-                                  ) : (
-                                    rightName
-                                  )
-                                ) : (
-                                  ''
+                                  <span className="whitespace-pre-line">{m.uraianParagraf || '-'}</span>
                                 )}
                               </td>
                             </tr>
@@ -1479,32 +1550,384 @@ export default function TrainingReportPage() {
                         })}
                       </tbody>
                     </table>
-                  </div>
-                );
-              })
-            )}
-
-            {/* 7. KESIMPULAN */}
-            <h2 className="mb-3 mt-7 border-b-2 border-slate-200 pb-1.5 text-base font-bold text-blue-900">7. Kesimpulan</h2>
-            {isEditMode ? (
-              <div className="space-y-2.5 rounded-lg border border-blue-200 bg-blue-50/30 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wide text-blue-700">
-                    Kesimpulan & Penutup
-                  </span>
-                  {(customKesimpulan !== null || customClosing !== null) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCustomKesimpulan(null);
-                        setCustomClosing(null);
-                      }}
-                      className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-300"
-                    >
-                      Reset ke Default
-                    </button>
                   )}
+                </>
+              )}
+            </div>
+
+            {/* SEGMEN 3. HASIL EVALUASI */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', marginBottom: '12px' }}>
+                3. Hasil Evaluasi Training
+              </div>
+              <table className="eval-table mb-4 w-full border-collapse text-sm">
+                <thead>
+                  <tr>
+                    <th className="border border-[#e1e7f0] bg-[#f8faff] px-3 py-2 text-left text-[#132879]">Indikator</th>
+                    <th className="w-1/4 border border-[#e1e7f0] bg-[#f8faff] px-3 py-2 text-left text-[#132879]">Sebelum</th>
+                    <th className="w-1/4 border border-[#e1e7f0] bg-[#f8faff] px-3 py-2 text-left text-[#132879]">Sesudah</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className="border border-[#e1e7f0] px-3 py-2">Rata-rata nilai</td>
+                    <td className="border border-[#e1e7f0] px-3 py-2">{fmtNum(computed.avgPre)}</td>
+                    <td className="border border-[#e1e7f0] px-3 py-2 font-bold text-[#132879]">{fmtNum(computed.avgPost)}</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <div
+                className="chartwrap mb-3"
+                style={{ border: '1px solid #e1e7f0', borderRadius: '12px', padding: '14px 16px', background: '#fbfcfe' }}
+              >
+                <div className="chart-title mb-2 text-xs font-extrabold text-[#132879]">
+                  Perbandingan Rata-rata Nilai per Tanggal
                 </div>
+                {Object.keys(computed.byDateScore).length === 0 ? (
+                  <div className="text-xs text-slate-500">Belum ada data evaluasi pre-test/post-test.</div>
+                ) : (
+                  Object.keys(computed.byDateScore)
+                    .sort()
+                    .map((dk) => {
+                      const g = computed.byDateScore[dk];
+                      const lbl = fmtDateShort(dk);
+                      const avgP = g.pre.length ? g.pre.reduce((a, b) => a + b, 0) / g.pre.length : null;
+                      const avgPo = g.post.length ? g.post.reduce((a, b) => a + b, 0) / g.post.length : null;
+                      return (
+                        <div key={dk} className="mb-2 space-y-1.5">
+                          {avgP !== null && (
+                            <div className="barline flex items-center gap-2 text-xs">
+                              <span className="w-24 font-bold text-[#526889]">{lbl} · Pre</span>
+                              <div className="bar-track h-2.5 flex-1 overflow-hidden rounded-full bg-[#e1e8f6]">
+                                <span
+                                  className="bar-fill pre block h-full rounded-full bg-slate-400"
+                                  style={{ width: `${avgP.toFixed(1)}%` }}
+                                />
+                              </div>
+                              <strong className="w-10 text-right text-slate-700">{fmtNum(avgP)}</strong>
+                            </div>
+                          )}
+                          {avgPo !== null && (
+                            <div className="barline flex items-center gap-2 text-xs">
+                              <span className="w-24 font-bold text-[#526889]">{lbl} · Post</span>
+                              <div className="bar-track h-2.5 flex-1 overflow-hidden rounded-full bg-[#e1e8f6]">
+                                <span
+                                  className="bar-fill alt block h-full rounded-full"
+                                  style={{
+                                    width: `${avgPo.toFixed(1)}%`,
+                                    background: '#2f5dca',
+                                    backgroundImage: 'linear-gradient(90deg, #2449ae, #4c89dd)',
+                                  }}
+                                />
+                              </div>
+                              <strong className="w-10 text-right text-[#132879]">{fmtNum(avgPo)}</strong>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                )}
+                <div className="legend mt-2 text-[11px] text-slate-500">
+                  Skala nilai 0–100. Per tanggal menggabungkan sesi pada tanggal tersebut.
+                </div>
+              </div>
+
+              <table className="kpi-small -mx-2 w-full border-separate border-spacing-2" role="presentation">
+                <tbody>
+                  <tr>
+                    <td className="w-1/3 rounded-xl border border-[#e1e7f0] bg-[#fbfcfe] p-3 text-center text-xs text-slate-500">
+                      <b className="block text-lg font-extrabold text-[#132879]">
+                        {computed.preScores.length ? `${computed.naik} orang` : '-'}
+                      </b>
+                      Nilai meningkat
+                    </td>
+                    <td className="w-1/3 rounded-xl border border-[#e1e7f0] bg-[#fbfcfe] p-3 text-center text-xs text-slate-500">
+                      <b className="block text-lg font-extrabold text-[#132879]">
+                        {computed.preScores.length ? `${computed.tetap} orang` : '-'}
+                      </b>
+                      Nilai tetap
+                    </td>
+                    <td className="w-1/3 rounded-xl border border-[#e1e7f0] bg-[#fbfcfe] p-3 text-center text-xs text-slate-500">
+                      <b className="block text-lg font-extrabold text-[#132879]">
+                        {computed.preScores.length ? `${computed.turun} orang` : '-'}
+                      </b>
+                      Nilai menurun
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            {/* SEGMEN 4. ANALISIS & TINDAK LANJUT */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', margin: 0 }}>
+                  4. Analisis & Tindak Lanjut
+                </div>
+                {isEditMode && (
+                  <button
+                    type="button"
+                    onClick={addAnalisis}
+                    className="rounded-md bg-[#2755b8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1b368f]"
+                  >
+                    + Tambah Analisis
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {isEditMode ? (
+                  effectiveAnalisis.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 p-3 text-xs text-slate-500">
+                      Belum ada poin analisis. Klik "+ Tambah Analisis" di kanan atas.
+                    </div>
+                  ) : (
+                    effectiveAnalisis.map((a, i) => (
+                      <div
+                        key={i}
+                        className="space-y-1.5 rounded-xl border border-[#e1e7f0] border-l-4 border-l-[#3157b5] bg-[#fbfcfe] p-3 text-sm"
+                      >
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={a.judul}
+                            onChange={(e) => updateAnalisisAt(i, { judul: e.target.value })}
+                            placeholder="Judul poin analisis..."
+                            className={`${EDIT_INPUT_CLS} text-xs font-bold text-[#132879]`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => removeAnalisisAt(i)}
+                            className="rounded bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700 hover:bg-rose-200"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={a.isi}
+                          onChange={(e) => updateAnalisisAt(i, { isi: e.target.value })}
+                          placeholder="Isi analisis / tindak lanjut..."
+                          className={`${EDIT_INPUT_CLS} text-xs`}
+                        />
+                      </div>
+                    ))
+                  )
+                ) : effectiveAnalisis.length > 0 ? (
+                  effectiveAnalisis.map((a, i) => (
+                    <div
+                      key={i}
+                      className="insight"
+                      style={{
+                        background: '#fbfcfe',
+                        border: '1px solid #e1e7f0',
+                        borderLeft: '4px solid #3157b5',
+                        borderRadius: '10px',
+                        padding: '11px 14px',
+                        fontSize: '13.5px',
+                        color: '#334155',
+                      }}
+                    >
+                      <strong style={{ color: '#132879' }}>{a.judul}</strong> {a.isi}
+                    </div>
+                  ))
+                ) : (
+                  <div className="rounded-lg border border-[#e1e7f0] bg-[#fbfcfe] p-3 text-sm text-slate-500">
+                    Belum ada data evaluasi untuk dianalisis.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* SEGMEN 5. DOKUMENTASI TRAINING */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', marginBottom: '6px' }}>
+                5. Dokumentasi Training
+              </div>
+              <div className="mb-3 text-xs text-slate-500">
+                <strong className="text-[#132879]">{photos.length} Foto Dokumentasi Kegiatan</strong> · {computed.tanggalRingkas}
+              </div>
+              <div id="photoGrid" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {photos.length === 0 ? (
+                  <div className="col-span-full rounded-xl border border-dashed border-slate-300 bg-[#fbfcfe] p-5 text-center text-xs text-slate-500">
+                    Belum ada foto dokumentasi terlampir.
+                  </div>
+                ) : (
+                  photos.map((photo, idx) => (
+                    <div key={idx} className="rounded-xl border border-[#e1e7f0] bg-[#fbfcfe] p-2.5">
+                      <img src={photo.src} alt={photo.caption} className="mb-2 h-48 w-full rounded-lg object-cover" />
+                      <div className="text-xs font-bold text-[#132879]">{photo.caption}</div>
+                      {isLoggedIn && (
+                        <div className="no-export mt-2 flex gap-1.5 print:hidden">
+                          <input
+                            type="text"
+                            value={photo.caption}
+                            onChange={(e) =>
+                              setPhotos((prev) => prev.map((p, i) => (i === idx ? { ...p, caption: e.target.value } : p)))
+                            }
+                            className="flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs"
+                            placeholder="Edit caption..."
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                            className="rounded-md bg-rose-100 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-200"
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* SEGMEN 6. DAFTAR HADIR */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', marginBottom: '12px' }}>
+                6. Daftar Hadir Training
+              </div>
+              {computed.sesiKeys.length === 0 ? (
+                <div className="text-xs text-slate-500">
+                  Belum ada data daftar hadir. Unggah file Excel absensi melalui tombol <strong>1. Upload File</strong>.
+                </div>
+              ) : (
+                computed.sesiKeys.map((dk, idx) => {
+                  const list = computed.sesiMap[dk];
+                  const half = Math.ceil(list.length / 2);
+                  const tglLbl = dk !== 'Tanpa Tanggal' ? fmtDateMed(dk) : '';
+                  return (
+                    <div key={dk} className="mb-4 last:mb-0">
+                      <div className="session-heading mb-2 flex items-center justify-between">
+                        <h3 className="text-sm font-extrabold text-[#132879]">
+                          Sesi {idx + 1} <span className="font-normal text-slate-500">{tglLbl}</span>
+                        </h3>
+                        <span className="session-count rounded-full border border-[#d7e3f6] bg-[#eef4ff] px-2.5 py-0.5 text-xs font-bold text-[#132879]">
+                          {list.length} entri
+                        </span>
+                      </div>
+                      <table className="attendance w-full border-collapse text-xs">
+                        <thead>
+                          <tr style={{ background: '#122476', color: '#ffffff' }}>
+                            <th className="no w-[7%] border border-[#e1e7f0] px-2 py-2 text-center">No.</th>
+                            <th className="w-[43%] border border-[#e1e7f0] px-2 py-2 text-left">Nama Peserta</th>
+                            <th className="no w-[7%] border border-[#e1e7f0] px-2 py-2 text-center">No.</th>
+                            <th className="w-[43%] border border-[#e1e7f0] px-2 py-2 text-left">Nama Peserta</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Array.from({ length: half }).map((_, i) => {
+                            const rIdx = i + half;
+                            const hasR = rIdx < list.length;
+                            const leftName = getAttendanceName(dk, i, list[i]);
+                            const rightName = hasR ? getAttendanceName(dk, rIdx, list[rIdx]) : '';
+                            return (
+                              <tr key={i}>
+                                <td className="no border border-[#e1e7f0] px-2 py-1.5 text-center">{i + 1}</td>
+                                <td className="border border-[#e1e7f0] px-2 py-1.5">
+                                  {isEditMode ? (
+                                    <input
+                                      type="text"
+                                      value={leftName}
+                                      onChange={(e) => setAttendanceName(dk, i, e.target.value)}
+                                      className={`${EDIT_INPUT_CLS} py-0.5 text-xs`}
+                                    />
+                                  ) : (
+                                    leftName
+                                  )}
+                                </td>
+                                <td className="no border border-[#e1e7f0] px-2 py-1.5 text-center">{hasR ? rIdx + 1 : ''}</td>
+                                <td className="border border-[#e1e7f0] px-2 py-1.5">
+                                  {hasR ? (
+                                    isEditMode ? (
+                                      <input
+                                        type="text"
+                                        value={rightName}
+                                        onChange={(e) => setAttendanceName(dk, rIdx, e.target.value)}
+                                        className={`${EDIT_INPUT_CLS} py-0.5 text-xs`}
+                                      />
+                                    ) : (
+                                      rightName
+                                    )
+                                  ) : (
+                                    ''
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* SEGMEN 7. KESIMPULAN */}
+            <div
+              className="v9-card"
+              style={{
+                background: '#ffffff',
+                border: '1px solid #e1e7f0',
+                borderRadius: '15px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              <div className="mb-2.5 flex items-center justify-between">
+                <div className="v9-section-title" style={{ fontSize: '18px', fontWeight: 800, color: '#132879', margin: 0 }}>
+                  7. Kesimpulan
+                </div>
+                {isEditMode && customKesimpulan !== null && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomKesimpulan(null)}
+                    className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-300"
+                  >
+                    Reset Default
+                  </button>
+                )}
+              </div>
+              {isEditMode ? (
                 <textarea
                   rows={3}
                   value={effectiveKesimpulan}
@@ -1512,51 +1935,82 @@ export default function TrainingReportPage() {
                   className={`${EDIT_INPUT_CLS} text-sm`}
                   placeholder="Paragraf kesimpulan..."
                 />
-                <textarea
-                  rows={2}
-                  value={effectiveClosing}
-                  onChange={(e) => setCustomClosing(e.target.value)}
-                  className={`${EDIT_INPUT_CLS} text-sm`}
-                  placeholder="Kalimat penutup..."
-                />
-                <div className="pt-2 text-sm">
-                  <div className="mb-1 text-slate-700">Hormat kami,</div>
-                  <div className="grid max-w-sm grid-cols-1 gap-1.5">
-                    <input
-                      type="text"
-                      value={meta.ttd}
-                      onChange={(e) => setMeta((prev) => ({ ...prev, ttd: e.target.value }))}
-                      placeholder="Nama Penandatangan (misal: Tim Training)"
-                      className={`${EDIT_INPUT_CLS} text-sm font-bold`}
-                    />
-                    <input
-                      type="text"
-                      value={meta.entitas}
-                      onChange={(e) => setMeta((prev) => ({ ...prev, entitas: e.target.value }))}
-                      placeholder="Entitas Pengelola"
-                      className={`${EDIT_INPUT_CLS} text-sm font-bold`}
-                    />
+              ) : (
+                <p className="whitespace-pre-line text-sm leading-relaxed text-[#475569]">{effectiveKesimpulan}</p>
+              )}
+            </div>
+
+            {/* CARD PENUTUP & TANDA TANGAN (NON-EDITABLE SIGNATURE: PROFIL GMAIL + PT SHELTER INDONESIA) */}
+            <div
+              style={{
+                border: '1px solid #dfe8f6',
+                background: '#f8faff',
+                borderRadius: '13px',
+                padding: '18px 20px',
+                marginTop: '14px',
+              }}
+            >
+              {isEditMode ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-[#132879]">Kalimat Penutup</span>
+                    {customClosing !== null && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomClosing(null)}
+                        className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-300"
+                      >
+                        Reset
+                      </button>
+                    )}
                   </div>
+                  <textarea
+                    rows={2}
+                    value={effectiveClosing}
+                    onChange={(e) => setCustomClosing(e.target.value)}
+                    className={`${EDIT_INPUT_CLS} text-sm`}
+                  />
                 </div>
+              ) : (
+                <div style={{ fontSize: '14px', lineHeight: '21px', color: '#475569', textAlign: 'justify' }}>
+                  {effectiveClosing}
+                </div>
+              )}
+
+              <div style={{ borderTop: '1px solid #e3eaf4', margin: '13px 0' }} />
+
+              <div
+                style={{
+                  borderLeft: '3px solid #3157b5',
+                  paddingLeft: '12px',
+                  fontSize: '14px',
+                  color: '#64748b',
+                  lineHeight: '21px',
+                }}
+              >
+                Hormat kami,
+                <br />
+                <b style={{ fontSize: '15.5px', color: '#132879' }}>{senderProfileName}</b>
+                <br />
+                <span style={{ fontSize: '14px', fontWeight: 700, color: '#64748b' }}>PT Shelter Indonesia</span>
               </div>
-            ) : (
-              <>
-                <p className="whitespace-pre-line text-sm text-slate-700">{effectiveKesimpulan}</p>
-                <p className="mt-2 whitespace-pre-line text-sm text-slate-700">{effectiveClosing}</p>
-                <p className="sig mt-5 text-sm">
-                  Hormat kami,
-                  <br />
-                  <b>{meta.ttd || 'Tim Training'}</b>
-                  <br />
-                  <b>{computed.entitas}</b>
-                </p>
-              </>
-            )}
+            </div>
           </div>
-          <div className="footer border-t border-slate-200 bg-slate-50 px-6 py-3 text-center text-xs text-slate-500">
+
+          <div
+            className="v9-footer"
+            style={{
+              background: '#f8faff',
+              borderTop: '1px solid #e2e8f0',
+              padding: '14px 24px',
+              fontSize: '12px',
+              color: '#64748b',
+              textAlign: 'center',
+            }}
+          >
             Laporan {computed.judul} • {computed.tanggalRingkas} • {computed.site}
           </div>
-        </main>
+        </div>
       </div>
 
       {/* MODAL UPLOAD 3-IN-1 */}
@@ -1607,10 +2061,17 @@ export default function TrainingReportPage() {
       {/* MODAL EDIT INFO */}
       {metaModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print:hidden">
-          <div className="w-full max-w-xl rounded-xl bg-white p-5 shadow-xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">Edit Informasi Pelaksanaan</h3>
-              <button type="button" onClick={() => setMetaModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-[#132879]">Edit Informasi Pelaksanaan</h3>
+                <p className="text-xs text-slate-500">Perubahan di sini otomatis memperbarui kop dan tabel informasi.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMetaModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
                 ✕
               </button>
             </div>
@@ -1624,34 +2085,33 @@ export default function TrainingReportPage() {
                   ['Metode', 'metode'],
                   ['Pemateri', 'pemateri'],
                   ['Pelaksanaan Sesi (Jam)', 'waktuSesi'],
-                  ['Nama Penandatangan', 'ttd'],
                 ] as [string, keyof ReportMeta][]
               ).map(([label, key]) => (
                 <div key={key}>
-                  <label className="mb-1 block font-semibold text-slate-700">{label}</label>
+                  <label className="mb-1 block font-bold text-slate-700">{label}</label>
                   <input
                     type="text"
                     value={draftMeta[key]}
                     onChange={(e) => setDraftMeta({ ...draftMeta, [key]: e.target.value })}
-                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                   />
                 </div>
               ))}
               <div className="sm:col-span-2">
-                <label className="mb-1 block font-semibold text-slate-700">Ringkasan Tujuan & Fokus Training</label>
+                <label className="mb-1 block font-bold text-slate-700">Ringkasan Tujuan & Fokus Training</label>
                 <textarea
                   rows={3}
                   value={draftMeta.tujuan}
                   onChange={(e) => setDraftMeta({ ...draftMeta, tujuan: e.target.value })}
-                  className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                 />
               </div>
             </div>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setMetaModalOpen(false)}
-                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold"
+                className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
               >
                 Batal
               </button>
@@ -1662,7 +2122,7 @@ export default function TrainingReportPage() {
                   setMetaModalOpen(false);
                   setStatus({ msg: 'Informasi pelaksanaan diperbarui.', type: 'ok' });
                 }}
-                className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+                className="rounded-lg bg-[#2755b8] px-4 py-2 text-xs font-bold text-white hover:bg-[#1b368f]"
               >
                 Simpan Perubahan
               </button>
@@ -1671,124 +2131,127 @@ export default function TrainingReportPage() {
         </div>
       )}
 
-      {/* MODAL KIRIM EMAIL */}
+      {/* MODAL KIRIM EMAIL (TANPA LAMPIRAN, SINKRON 2 ARAH PENERIMA) */}
       {emailModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print:hidden">
-          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl bg-white p-5 shadow-xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">Kirim Laporan via Email</h3>
-              <button type="button" onClick={() => setEmailModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-[#132879]">Kirim Laporan via Email</h3>
+                <p className="text-xs text-slate-500">Laporan HTML dikirim langsung di dalam isi email.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEmailModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
                 ✕
               </button>
             </div>
 
-            <div className="mb-3 rounded-md bg-slate-100 px-3 py-2 text-xs text-slate-700">
-              Pengirim aktif: <b>{session?.user?.email}</b>
+            <div className="mb-4 flex items-center justify-between rounded-xl border border-[#dfe8f6] bg-[#f8faff] px-3.5 py-2.5 text-xs">
+              <div>
+                <span className="text-slate-500">Pengirim aktif: </span>
+                <b className="text-[#132879]">{senderProfileName}</b>{' '}
+                <span className="text-slate-500">({session?.user?.email})</span>
+              </div>
             </div>
 
-            <div className="space-y-3 text-xs">
+            <div className="space-y-3.5 text-xs">
+              {/* SECTION PENERIMA (2-WAY SYNC DENGAN HTML) */}
+              <div className="rounded-xl border border-[#d7e3f6] bg-[#f3f7ff] p-3.5">
+                <label className="mb-1.5 block font-bold text-[#132879]">
+                  Penerima Laporan (otomatis sinkron dengan kop & isi laporan)
+                </label>
+                <div className="flex items-center overflow-hidden rounded-lg border border-slate-300 bg-white focus-within:border-[#2755b8]">
+                  <span className="select-none border-r border-slate-200 bg-slate-100 px-3 py-2 font-extrabold text-[#132879]">
+                    Yth.
+                  </span>
+                  <input
+                    type="text"
+                    value={effectiveRecipient}
+                    onChange={(e) => setCustomRecipient(e.target.value)}
+                    placeholder="Nama / Jabatan Penerima (misal: Manajemen Site)"
+                    className="w-full px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none"
+                  />
+                </div>
+                <div className="mt-2.5 rounded-lg border border-[#e1e7f0] bg-white p-2.5 text-[11.5px] leading-relaxed text-slate-600">
+                  <div className="font-bold text-[#132879]">Yth. {effectiveRecipient},</div>
+                  <div className="mt-1">
+                    Bersama email ini kami sampaikan Laporan Giat Training{' '}
+                    <b className="text-slate-800">"{computed.judul}"</b> yang dilaksanakan pada{' '}
+                    <b className="text-slate-800">{computed.hariTanggal}</b>.
+                  </div>
+                  <div className="mt-2 border-t border-slate-100 pt-1.5 text-[11px] text-slate-500">
+                    Hormat kami, <b className="text-[#132879]">{senderProfileName}</b> · PT Shelter Indonesia
+                  </div>
+                </div>
+              </div>
+
               <div>
-                <label className="mb-1 block font-semibold">Kepada (To) * (pisahkan koma jika lebih dari 1)</label>
+                <label className="mb-1 block font-bold text-slate-700">
+                  Kepada (To) * <span className="font-normal text-slate-400">(pisahkan koma jika lebih dari 1)</span>
+                </label>
                 <input
                   type="text"
                   value={emailForm.to}
                   onChange={(e) => setEmailForm({ ...emailForm, to: e.target.value })}
                   placeholder="manajemen1@perusahaan.com, manajemen2@perusahaan.com"
-                  className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                 />
               </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block font-semibold">CC (opsional, pisahkan koma)</label>
+                  <label className="mb-1 block font-bold text-slate-700">CC (opsional)</label>
                   <input
                     type="text"
                     value={emailForm.cc}
                     onChange={(e) => setEmailForm({ ...emailForm, cc: e.target.value })}
-                    placeholder="cc1@perusahaan.com, cc2@perusahaan.com"
-                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                    placeholder="cc1@perusahaan.com"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">BCC (opsional, pisahkan koma)</label>
+                  <label className="mb-1 block font-bold text-slate-700">BCC (opsional)</label>
                   <input
                     type="text"
                     value={emailForm.bcc}
                     onChange={(e) => setEmailForm({ ...emailForm, bcc: e.target.value })}
                     placeholder="bcc1@perusahaan.com"
-                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                   />
                 </div>
               </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block font-semibold">Nama Pengirim</label>
+                  <label className="mb-1 block font-bold text-slate-700">Subjek Email *</label>
                   <input
                     type="text"
-                    value={emailForm.senderName}
-                    onChange={(e) => setEmailForm({ ...emailForm, senderName: e.target.value })}
-                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                    value={emailForm.subject}
+                    onChange={(e) => setEmailForm({ ...emailForm, subject: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Reply-To (opsional)</label>
+                  <label className="mb-1 block font-bold text-slate-700">Reply-To (opsional)</label>
                   <input
                     type="email"
                     value={emailForm.replyTo}
                     onChange={(e) => setEmailForm({ ...emailForm, replyTo: e.target.value })}
-                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
+                    placeholder="balas-ke@perusahaan.com"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-[#2755b8] focus:outline-none"
                   />
                 </div>
               </div>
-              <div>
-                <label className="mb-1 block font-semibold">Subjek Email *</label>
-                <input
-                  type="text"
-                  value={emailForm.subject}
-                  onChange={(e) => setEmailForm({ ...emailForm, subject: e.target.value })}
-                  className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block font-semibold">Pesan Pengantar (Plain-Text Fallback)</label>
-                <textarea
-                  rows={4}
-                  value={emailForm.body}
-                  onChange={(e) => setEmailForm({ ...emailForm, body: e.target.value })}
-                  className="w-full rounded-md border border-slate-300 px-2.5 py-1.5"
-                />
-              </div>
-              <div className="space-y-1.5 pt-1">
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={emailForm.attachHtml}
-                    onChange={(e) => setEmailForm({ ...emailForm, attachHtml: e.target.checked })}
-                  />
-                  Lampirkan juga file Laporan HTML (.html)
-                </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={emailForm.attachExcel}
-                    onChange={(e) => setEmailForm({ ...emailForm, attachExcel: e.target.checked })}
-                  />
-                  File Excel sumber ({rawExcelFiles.length} file)
-                </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={emailForm.attachPpt}
-                    onChange={(e) => setEmailForm({ ...emailForm, attachPpt: e.target.checked })}
-                  />
-                  File Materi PPT ({rawPptFile ? rawPptFile.name : 'belum diunggah'})
-                </label>
-              </div>
             </div>
-            <div className="mt-4 flex justify-end gap-2">
+
+            <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setEmailModalOpen(false)}
-                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold"
+                className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
               >
                 Batal
               </button>
@@ -1796,7 +2259,7 @@ export default function TrainingReportPage() {
                 type="button"
                 disabled={isSendingEmail || !session?.user?.email}
                 onClick={handleSendEmail}
-                className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-50"
               >
                 {isSendingEmail ? 'Mengirim...' : 'Kirim Sekarang'}
               </button>
